@@ -154,6 +154,9 @@ class Home(unittest.TestCase):
         os.utime(path, (stamp, stamp))
         aged = getattr(self, "aged_changes", None)
         if aged is not None:
+            if path.is_file() or path.is_symlink():
+                info = path.lstat()
+                aged[(info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns)] = info.st_mtime
             for current, dirs, files in os.walk(path, followlinks=False):
                 for entry in [Path(current), *(Path(current) / name for name in dirs + files)]:
                     info = entry.lstat()

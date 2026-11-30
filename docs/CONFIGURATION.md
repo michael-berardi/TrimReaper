@@ -53,7 +53,7 @@ Paths are absolute or start with `~/`. Here `~` is the reap home (`home`), not t
 | `cleanEscalateRepoHours` | `2` | Rung 1: regenerable output of a repository idle this many hours goes, whatever `projectIdleHours` says and even when the repository is dirty or has a stash. |
 | `compressLogsIdleDays` | `2` | History files (transcripts, receipts, logs) unchanged this many days get lossless compression (`compressLogsMode`); nothing is lost. `0`: off. |
 | `compressLogsRoots` | `[]` | Folders inside home that `compress-logs` walks recursively (for example an agent's session-history folder); relative to home unless absolute or `~`-prefixed. Home itself, `/`, `.git` and protected names are refused. Empty: the target does nothing. |
-| `compressLogsMode` | `"apfs"` | `"apfs"` (default): transparent lossless APFS compression via `afsctool` (filenames unchanged). `"gzip"`: opt-in verified `.gz` compression (`gzip -c`, byte-verified with `gzip -dc`, then original unlinked). |
+| `compressLogsMode` | `"apfs"` | `"apfs"` (default): transparent lossless APFS compression via `afsctool` (filenames unchanged). `"gzip"`: opt-in verified `.gz` compression (`gzip -c`, byte-verified with `gzip -dc`, then original unlinked). Note: already-gzipped stores gain nothing from `compress-logs`, and files smaller than 128 KiB are skipped. |
 | `cleanEmergencyPercent` | `90` | At or above this measured occupancy, rungs 2 and up accept worktrees and finished jobs' folders idle `cleanEmergencyHours`. `0`: off. |
 | `cleanEmergencyHours` | `6` | The idle window the emergency uses; every other gate is unchanged. |
 | `taggedCacheIdleHours` | `6` | A folder holding a valid `CACHEDIR.TAG` (build caches other than Cargo targets, found under the job cache, agent scratch, worktree homes, code homes and the user temp folder) goes once nothing in it changed for this many hours, no process holds it, no build tool runs and it holds no release artifact. Ladder rungs use at most 2. `0`: off. |
@@ -75,6 +75,31 @@ Paths are absolute or start with `~/`. Here `~` is the reap home (`home`), not t
 | `agentScratchIdleMaxEntries` | `3000000` | How many entries one agent-scratch folder's idle walk may list. A folder that outgrows its budget is kept, and the receipt names the budget the walk spent. A whole number of at least 1. |
 | `agentScratchIdleMaxBytes` | `0` | How many bytes one agent-scratch folder's idle walk may see. `0` is no byte bound at all: bytes bound no work, so the entry budget is what limits the walk. A folder that outgrows a bound you set is kept, and the receipt names the bound and what the walk spent. A whole number of at least 0. |
 | `agentScratchIdleMaxSeconds` | `60` | How long one agent-scratch folder's idle walk may take. A walk that runs out of time is not idle: the folder is kept, and the receipt names the seconds it spent. A whole number of at least 1. |
+
+## Cold history compression and offload recipe
+
+Keep active transcripts and run logs on the internal SSD while transparently compressing idle text logs and offloading older cold folders to an overflow drive (leaving symlinks so every tool still reads them):
+
+```json
+{
+  "policy": {
+    "compressLogsRoots": [
+      "~/.agent/logs",
+      "~/.agent/sessions"
+    ]
+  },
+  "offload": {
+    "root": "/Volumes/OverflowDrive/TrimReaper Overflow",
+    "sources": [
+      {"path": "~/.agent/archives", "children": true, "quietMinutes": 20160},
+      {"path": "~/.agent/sessions", "children": true, "quietMinutes": 20160}
+    ]
+  }
+}
+```
+
+- `compress-logs` skips files under 128 KiB and already-compressed `.gz` stores; for already-gzipped session or archive stores, configure an `offload.sources` entry with `children: true` and `quietMinutes` (e.g. `20160` = 14 days).
+- Avoid adding active package-manager caches (such as `~/.cache/uv`) to `offload.sources`: let `dev-tool-caches` prune them in place instead of symlinking a live cache onto a removable drive.
 
 ## Jobs
 

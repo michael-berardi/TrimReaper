@@ -1776,6 +1776,116 @@ def clean_rust_busy_gate(entry: dict) -> None:
         raise ReapRefused("in-use:" + ",".join(busy))
 
 
+CLEAN_TEMP_FILE_MIN_HOURS = 24
+CLEAN_TEMP_FILE_SAMPLE_LIMIT = 25
+
+
+def clean_temp_root_prefixes(roots: list[str]) -> tuple[str, ...]:
+    """Folded path prefixes for temp roots, including both `/private/...` and plain macOS spellings."""
+    prefixes = []
+    for r in roots:
+        clean_r = r.rstrip("/")
+        prefixes.append(reap_fold(clean_r + "/"))
+        if clean_r.startswith("/private/"):
+            prefixes.append(reap_fold(clean_r[len("/private"):] + "/"))
+    return tuple(dict.fromkeys(prefixes))
+
+
+def clean_temp_files_held(table: dict, roots: list[str]) -> tuple[set, list[str]]:
+    """Inodes currently open under `roots` plus folded live command lines, for loose temp-file gating.
+    Filtering `lsof` paths to `roots` before calling `stat` avoids stalling on unrelated network or removable mounts."""
+    prefixes = clean_temp_root_prefixes(roots)
+    held = set()
+    for _, _, _, name in table.get("files", ()):
+        if not name:
+            continue
+        folded = reap_fold(name)
+        if prefixes and not any(folded.startswith(p) for p in prefixes):
+            continue
+        try:
+            got = os.stat(name)
+            held.add((got.st_dev, got.st_ino))
+        except OSError:
+            continue
+    cmds = [reap_fold(cmd) for _, cmd in table.get("commands", ()) if cmd]
+    return held, cmds
+
+
+def clean_temp_file_cmd_match(root: str, name: str, cmds: list[str]) -> bool:
+    """True when a live process command line references `root/name` under either `/private/...` or plain spelling."""
+    full = os.path.join(root, name)
+    candidates = [reap_fold(full)]
+    if full.startswith("/private/"):
+        candidates.append(reap_fold(full[len("/private"):]))
+    for cmd in cmds:
+        if any(c in cmd for c in candidates):
+            return True
+    return False
+
+
+def clean_temp_nested_git_proof(path: str, original: str) -> None:
+    """Prove every git repository inside a temp-root folder is clean, stash-free, on a branch with a remote upstream,
+    and has zero unpushed commits across HEAD, every local branch, and every tag, with no protected leaves, preserving
+    retention markers, or bare/unlinked git dirs."""
+    repos, git_dirs = [], []
+    reap_protected_scan(path, allow_git=True, markers=True, repos=repos, git_dirs=git_dirs)
+    if git_dirs or not repos or len(repos) > 16:
+        raise ReapRefused(original)
+    for repo in sorted(repos):
+        rel = os.path.relpath(repo, path)
+        tag = os.path.basename(path) if rel == "." else rel
+        with reap_git_session(repo):
+            code, out = reap_git_clean_closed(repo)
+            if code != 0:
+                raise ReapRefused(f"nested-git-unproven:status-exit-{code}:{tag}")
+            if out.strip():
+                raise ReapRefused(f"nested-git-dirty:{tag}")
+            code, stashes = reap_git(repo, "stash", "list")
+            if code != 0 or stashes.strip():
+                raise ReapRefused(f"nested-git-stash:{tag}")
+            code, branch = reap_git(repo, "symbolic-ref", "-q", "HEAD")
+            if code != 0:
+                raise ReapRefused(f"nested-git-detached:{tag}")
+            bname = branch.strip().removeprefix("refs/heads/")
+            code, upstream = reap_git(repo, "rev-parse", "--symbolic-full-name", f"{bname}@{{upstream}}")
+            upstream = upstream.strip()
+            if code != 0 or not upstream.startswith("refs/remotes/"):
+                raise ReapRefused(f"nested-git-no-upstream:{bname}")
+            code, ahead = reap_git(repo, "rev-list", "--count", "HEAD", "--not", upstream)
+            if code != 0 or not ahead.strip().isdigit() or int(ahead):
+                raise ReapRefused(f"nested-git-unpushed:{bname}")
+            code, ahead_all = reap_git(repo, "rev-list", "--count", "--branches", "--tags", "--not", "--remotes")
+            if code != 0 or not ahead_all.strip().isdigit() or int(ahead_all):
+                raise ReapRefused(f"nested-git-unpushed:{tag}")
+
+
+def clean_temp_regen_git_proof(parent: str, child_name: str) -> None:
+    """When a temp folder kept for `protected-leaf` is itself a git repository, require the regenerable child to be
+    git-ignored and completely untracked before reaping it."""
+    if not os.path.lexists(os.path.join(parent, ".git")):
+        return
+    with reap_git_session(parent):
+        code, tracked = reap_git(parent, "ls-files", "--", child_name)
+        if code != 0 or tracked.strip():
+            raise ReapRefused("tracked-in-git:" + child_name)
+        code, _ = reap_git(parent, "check-ignore", "-q", "--", child_name)
+        if code != 0:
+            raise ReapRefused("not-git-ignored:" + child_name)
+
+
+def clean_temp_folder_gates(path: str, entry: dict) -> None:
+    """Temp-root folder gates: normal `clean_folder_gates`, except a `nested-git:` refusal may pass when every nested
+    repository is proved clean, stash-free, and fully pushed to its remote (and no protected leaves or bare git dirs exist)."""
+    try:
+        clean_folder_gates(path)
+    except ReapRefused as refusal:
+        if not str(refusal).startswith("nested-git:"):
+            raise
+        clean_temp_nested_git_proof(path, str(refusal))
+        entry["allowGit"] = True
+        clean_memo_put(("temp-folder-git", path), True)
+
+
 def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
     path, kind = entry["path"], entry["name"]
     if kind == "tagged-caches":  # its own window: a job folder's evidence window (clean_scratch_debris_gates) does not apply to a cache
@@ -1786,6 +1896,10 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
         clean_scratch_debris_gates(entry, table)
     if kind == "project-dependencies":
         clean_project_gates(entry, table)
+    elif kind == "agent-leftovers" and entry.get("tempRoot"):
+        clean_once(("temp-folder", path), lambda: clean_temp_folder_gates(path, entry), table is None)
+        if table is not None and clean_memo_get(("temp-folder-git", path)):
+            entry["allowGit"] = True
     elif kind != "rust-build-output":
         clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
     if kind == "project-dependencies":
@@ -1820,6 +1934,8 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
     elif kind == "agent-leftovers":
         if os.lstat(path).st_uid != os.getuid():
             raise ReapRefused("not-owned-by-user")
+        if entry.get("regenChild"):
+            clean_temp_regen_git_proof(entry["root"], os.path.basename(path))
         clean_stale_tree(path, entry.get("idleHours", 6), fresh=table is None)
     elif kind == "browser-clones":
         info = os.lstat(path)
@@ -1911,21 +2027,32 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                     add("agent-leftovers", child.path, root)
         seen = {e["path"] for e in entries}
         sessions_root = os.path.realpath(f"/private/tmp/claude-{os.getuid()}")
+        temp_file_candidates: list[tuple[str, int, list]] = []
         for root, hours in clean_temp_roots():
-            hours = min(hours, temp_hours) if temp_hours else hours
+            dir_hours = min(hours, temp_hours) if temp_hours else hours
+            file_hours = max(CLEAN_TEMP_FILE_MIN_HOURS, dir_hours)
+            file_cutoff = now() - file_hours * 3600
+            root_files = []
             for child in clean_scan(root, "agent-leftovers", errors):
                 if child.path in seen or os.path.realpath(child.path) == sessions_root or CLEAN_TEMP_SYSTEM.match(child.name) \
-                        or reap_protected(child.name) or not clean_directory(child, "agent-leftovers", errors):
+                        or reap_protected(child.name):
                     continue
                 if child.name == "node-compile-cache" or CLEAN_TEMP_BUILD.match(child.name):
                     continue   # temp-build-caches' own, with its one-hour window
                 try:
-                    if child.stat(follow_symlinks=False).st_uid != os.getuid():
-                        continue
+                    info = child.stat(follow_symlinks=False)
                 except OSError as error:
                     errors.append({"clean": "agent-leftovers", "path": clean_tilde(child.path), "error": clean_os_refusal(error)})
                     continue
-                add("agent-leftovers", child.path, root, idleHours=hours)
+                if info.st_uid != os.getuid():
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    add("agent-leftovers", child.path, root, idleHours=dir_hours, tempRoot=True)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and reap_scratch_changed(info) <= file_cutoff:
+                    blk = getattr(info, "st_blocks", 0) * 512 or info.st_size
+                    root_files.append((child.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, blk))
+            if root_files:
+                temp_file_candidates.append((root, file_hours, root_files))
     if "browser-clones" in only:
         for root in clean_clone_roots():
             for clone in clean_scan(root, "browser-clones", errors):
@@ -1962,7 +2089,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 target = os.path.join(darwin_root, spec["name"])
                 if os.path.isdir(target) and not os.path.islink(target):
                     add("darwin-user-caches", target, darwin_root, tool=spec["name"], busy=spec["busy"], idleHours=darwin_hours)
-    table = reap_process_table() if entries else None
+    table = reap_process_table() if (entries or ("agent-leftovers" in only and temp_file_candidates)) else None
     for entry in entries:
         if "keep" in entry:   # kept at discovery (the newest releases or outputs, an unproved reference search): nothing to probe
             continue
@@ -1979,6 +2106,46 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 clean_extra_gates(entry, table)
         except (ReapRefused, OSError) as error:
             entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
+    if "agent-leftovers" in only:
+        # Temp-root folders kept only because they contain a protected leaf (such as `.wrangler` or `.env`) stay intact,
+        # while their direct regenerable children (such as `node_modules`) may still be reaped if they hold no protected names.
+        regen_children = []
+        for entry in entries:
+            if entry["name"] != "agent-leftovers" or not entry.get("tempRoot"):
+                continue
+            if not str(entry.get("keep") or "").startswith("protected-leaf:"):
+                continue
+            parent = entry["path"]
+            for child in clean_scan(parent, "agent-leftovers", errors):
+                if reap_protected(child.name) or not clean_directory(child, "agent-leftovers", errors):
+                    continue
+                manifests = clean_output_manifests(child.name, CLEAN_PROJECT_OUTPUTS)
+                if manifests is None:
+                    continue
+                if manifests and not any(os.path.isfile(os.path.join(parent, m)) for m in manifests):
+                    continue
+                try:
+                    if child.stat(follow_symlinks=False).st_uid != os.getuid():
+                        continue
+                except OSError:
+                    continue
+                child_entry = {"name": "agent-leftovers", "kind": "debris", "path": child.path, "root": parent,
+                               "paths": [child.path], "tier": "safe", "idleHours": entry["idleHours"], "regenChild": True}
+                try:
+                    clean_extra_gates(child_entry, table)
+                except (ReapRefused, OSError) as error:
+                    child_entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
+                regen_children.append(child_entry)
+        entries.extend(regen_children)
+        if temp_file_candidates:
+            held_inodes, cmds = clean_temp_files_held(table or {}, [r for r, _, _ in temp_file_candidates])
+            for root, file_hours, root_files in temp_file_candidates:
+                kept_files = [f for f in root_files
+                              if (f[1], f[2]) not in held_inodes and not clean_temp_file_cmd_match(root, f[0], cmds)]
+                if kept_files:
+                    entries.append({"name": "agent-leftovers", "kind": "temp-file-batch", "path": root, "root": root,
+                                    "paths": [], "tier": "safe", "idleHours": file_hours, "files": kept_files,
+                                    "fileCount": len(kept_files), "bytes": sum(f[6] for f in kept_files), "sizeComplete": True})
     return entries
 
 
@@ -3224,9 +3391,91 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
             checks=result["checks"], dfDeltaBytes=entry["dfDeltaBytes"])
 
 
+def clean_remove_temp_files(entry: dict, run_id: str) -> None:
+    """Descriptor-relative removal of loose idle regular files directly inside a live `clean_temp_roots()` folder.
+    Re-verifies every file's identity (dev, inode, size, mtime, ctime), ownership, link count, idle window, and
+    open-handle status right before `unlinkat`, and writes one summary receipt per root."""
+    root = entry["path"]
+    allowed_roots = {os.path.realpath(r) for r, _ in clean_temp_roots()}
+    if reap_canon(root) != root or root not in allowed_roots:
+        raise ReapRefused("outside-temp-roots")
+    files = entry.get("files") or []
+    if not files:
+        entry["keep"] = "no-files"
+        return
+    expected_root = os.lstat(root)
+    if stat.S_ISLNK(expected_root.st_mode) or not stat.S_ISDIR(expected_root.st_mode):
+        raise ReapRefused("root-not-a-real-directory")
+    clean_receipt("plan", entry, run_id, bytes=entry.get("bytes"), fileCount=len(files))
+    free_before = clean_free()
+    root_fd = None
+    removed_count, removed_bytes, skipped_count, samples = 0, 0, 0, []
+    try:
+        table = reap_process_table()
+        held_inodes, cmds = clean_temp_files_held(table, [root])
+        cutoff = now() - max(CLEAN_TEMP_FILE_MIN_HOURS, entry.get("idleHours", CLEAN_TEMP_FILE_MIN_HOURS)) * 3600
+        uid = os.getuid()
+        root_fd = os.open(root, REAP_ROOT_FLAGS)
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (expected_root.st_dev, expected_root.st_ino):
+            raise ReapRefused("root-changed")
+        for name, dev, ino, size, mtime_ns, ctime_ns, blk in files:
+            if not name or "/" in name or name in (".", "..") or CLEAN_TEMP_SYSTEM.match(name) or reap_protected(name):
+                skipped_count += 1
+                continue
+            try:
+                cur = os.lstat(name, dir_fd=root_fd)
+            except FileNotFoundError:
+                skipped_count += 1
+                continue
+            if (not stat.S_ISREG(cur.st_mode) or cur.st_uid != uid or cur.st_nlink != 1
+                    or (cur.st_dev, cur.st_ino, cur.st_size, cur.st_mtime_ns, cur.st_ctime_ns) != (dev, ino, size, mtime_ns, ctime_ns)
+                    or reap_scratch_changed(cur) > cutoff
+                    or (cur.st_dev, cur.st_ino) in held_inodes
+                    or clean_temp_file_cmd_match(root, name, cmds)):
+                skipped_count += 1
+                continue
+            try:
+                os.unlink(name, dir_fd=root_fd)
+            except FileNotFoundError:
+                skipped_count += 1
+                continue
+            except OSError:
+                skipped_count += 1
+                continue
+            removed_count += 1
+            removed_bytes += blk
+            if len(samples) < CLEAN_TEMP_FILE_SAMPLE_LIMIT:
+                samples.append(name)
+    except (ReapRefused, OSError) as refusal:
+        reason = str(refusal) if isinstance(refusal, ReapRefused) else clean_os_refusal(refusal)
+        clean_receipt("result", entry, run_id, outcome="refused", reason=reason, removed=removed_count, skipped=skipped_count)
+        raise ReapRefused(reason)
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    after = clean_free()
+    df_delta = (after - free_before) if None not in (after, free_before) else None
+    entry["dfDeltaBytes"] = df_delta
+    entry["removedCount"] = removed_count
+    entry["skippedCount"] = skipped_count
+    entry["bytes"] = removed_bytes
+    if removed_count:
+        entry["outcome"] = "removed"
+        clean_receipt("result", entry, run_id, outcome="deleted", removed=removed_count, removedBytes=removed_bytes,
+                      skipped=skipped_count, sampleNames=samples, dfDeltaBytes=df_delta)
+    else:
+        entry["outcome"] = "refused"
+        entry["reason"] = "all-skipped-at-recheck"
+        clean_receipt("result", entry, run_id, outcome="refused", reason="all-skipped-at-recheck",
+                      removed=0, skipped=skipped_count, dfDeltaBytes=df_delta)
+
+
 def clean_act(entry: dict, run_id: str, days: int) -> None:
     if entry["kind"] == "tool-cache":
         return clean_run_tool(entry, run_id)
+    if entry["kind"] == "temp-file-batch":
+        return clean_remove_temp_files(entry, run_id)
     if entry["kind"] == "debris":
         with ExitStack() as stack:
             if entry["name"] in ("rust-build-output", "project-dependencies"):
@@ -3241,7 +3490,7 @@ def clean_act(entry: dict, run_id: str, days: int) -> None:
                         stack.enter_context(reap_locks(clean_rust_lock_paths(entry["target"], entry["repo"])[1:], create=False))
             if entry["name"] == "tagged-caches":  # Cargo's own build locks, held through the removal
                 stack.enter_context(reap_locks(clean_tagged_lock_paths(entry["path"]), create=False))
-            clean_remove_folder(entry, run_id, entry["root"], False, lambda: clean_extra_gates(entry))
+            clean_remove_folder(entry, run_id, entry["root"], bool(entry.get("allowGit")), lambda: clean_extra_gates(entry))
             if entry["name"] == "overflow-retention" and entry.get("outcome") == "removed":
                 clean_overflow_unlink(entry)
         return
@@ -3472,7 +3721,9 @@ def clean_inventory() -> list[dict]:
 # ---- entry points ---------------------------------------------------------------------------------------------------
 
 def clean_shown(entry: dict) -> dict:
-    out = {k: v for k, v in entry.items() if k not in ("spec", "git", "gitdir", "paths", "sizePaths", "root", "repo", "templates", "listCommand")}
+    out = {k: v for k, v in entry.items()
+           if k not in ("spec", "git", "gitdir", "paths", "sizePaths", "root", "repo", "templates", "listCommand",
+                        "files", "tempRoot", "allowGit", "regenChild")}
     for key in ("path",):
         if out.get(key):
             out[key] = clean_tilde(out[key])
@@ -3611,6 +3862,8 @@ CLEAN_DONE = ("cleaned", "removed", "worktree-entry-forgotten")
 
 
 def clean_entry_key(entry: dict) -> str:
+    if entry.get("kind") == "temp-file-batch":
+        return f"temp-file-batch:{entry.get('path')}:{entry.get('idleHours')}"
     return entry.get("path") or (entry["name"] + ":" + str(entry.get("command")))
 
 
@@ -3670,6 +3923,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                     entry.setdefault("keep", "size-incomplete")
             elif entry["paths"]:
                 to_size.append(entry)
+            elif entry.get("kind") == "temp-file-batch":
+                entry["sizeComplete"] = True
             else:
                 entry["bytes"], entry["sizeComplete"] = known or (0, True)
         clean_size_all(to_size)

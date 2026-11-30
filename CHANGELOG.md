@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.0 (2026-11-30)
+
+- **Loose idle files in temp roots (`agent-leftovers`).** `agent-leftovers` now also reaps loose regular files sitting directly in `clean_temp_roots()` (`/tmp` or `$TMPDIR`) when they are user-owned, non-symlink, single-link (`st_nlink == 1`), not system/dotfile/protected names, idle at least 24 hours (72 hours in per-user `$TMPDIR`, never shortened below 24 hours on ladder rungs, checked with `max(mtime, ctime)`), and not held open or referenced by any live process. Removal re-verifies every file's identity (`dev`, `inode`, `size`, `mtime`, `ctime`) right before descriptor-relative `unlinkat` and records one summary receipt per root.
+- **Clean, pushed nested git clones and protected-leaf regenerable children in temp roots (`agent-leftovers`).** A temp-root directory kept only for `nested-git:*` now passes when every nested repository is proved clean, stash-free, on a branch with a remote upstream, and fully pushed (with no protected leaves or bare git dirs). A temp-root directory kept for `protected-leaf:*` (such as `.wrangler` or `.env`) stays intact along with its protected leaves while its direct regenerable output children (such as `node_modules` beside `package.json`) may be reaped if the child itself holds no protected names, is idle, and has no open holders.
+- **Documentation:** Added a cold-history compression and overflow-offload recipe to `docs/CONFIGURATION.md`.
+
 ## 0.26.5 (2026-11-30)
 
 - **Shared `/tmp` leftovers and temp build caches actually remove instead of refusing with `allowed-root-encloses-system-root`.** `clean_temp_roots()` scans `os.path.realpath("/tmp")` (`/private/tmp` on macOS, `/tmp` on Linux) for `agent-leftovers` and `temp-build-caches`, but `clean_remove_folder` passed that shared temp root directly to `reap_vet_root`, which unconditionally refused it because `/tmp` and `/private/tmp` are listed in `REAP_SYSTEM_PARENTS`. `reap_vet_root` remains strict for all configured roots, worktrees, and general rules; `clean_vet_root` now admits only a direct, non-symlink, user-owned, non-system child of `os.path.realpath("/tmp")` planned by `agent-leftovers` or `temp-build-caches`, while keeping the full inode fence, protected-leaf check, fresh ownership check, stale-tree gate, and open-handle probe.

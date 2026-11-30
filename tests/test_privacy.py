@@ -31,8 +31,8 @@ FORBIDDEN_ENDPOINT = re.compile(
 
 class Privacy(unittest.TestCase):
     def test_version_matches_the_release_entry(self):
-        self.assertEqual(__version__, "0.26.5")
-        self.assertIn("## 0.26.5 (2026-11-30)", (ROOT / "CHANGELOG.md").read_text())
+        self.assertEqual(__version__, "0.27.0")
+        self.assertIn("## 0.27.0 (2026-11-30)", (ROOT / "CHANGELOG.md").read_text())
 
     def test_no_telemetry_package_or_endpoint_in_shipped_code(self):
         for path in SOURCE_FILES:

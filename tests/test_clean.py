@@ -287,6 +287,126 @@ class Debris(Home):
         finally:
             shutil.rmtree(sample, ignore_errors=True)
 
+    def test_loose_temp_files_reap_idle_regular_files_and_protect_unsafe_cases(self):
+        old_file = self.put(self.sharedtmp, "stale-report.pdf", b"x" * 4096)
+        fresh_file = self.put(self.sharedtmp, "fresh-report.pdf", b"y" * 4096)
+        dotfile = self.put(self.sharedtmp, ".hidden.tmp", b"h" * 64)
+        env_file = self.put(self.sharedtmp, ".env.local", b"SECRET=1")
+        lock_file = self.put(self.sharedtmp, "agent.lock", b"1")
+        pid_file = self.put(self.sharedtmp, "agent.pid", b"1")
+        sock_file = self.put(self.sharedtmp, "agent.sock", b"1")
+        open_file = self.put(self.sharedtmp, "open-file.bin", b"o" * 4096)
+        hard_target = self.put(self.sharedtmp, "hard-target.bin", b"k" * 4096)
+        hard_link = self.sharedtmp / "hard-link.bin"
+        os.link(hard_target, hard_link)
+        sym_target = self.put(self.tmp, "outside.txt", b"keep")
+        sym_link = self.sharedtmp / "link.txt"
+        os.symlink(sym_target, sym_link)
+        for p in (old_file, dotfile, env_file, lock_file, pid_file, sock_file, open_file, hard_target, hard_link):
+            self.age(p, 2)
+        table = {"files": [("123", "proc", "5r", str(open_file))], "commands": []}
+        with mock.patch.object(clean, "reap_process_table", return_value=table):
+            planned = self.run_target("agent-leftovers", True)
+            self.assertEqual(planned["summary"]["candidates"], 1, planned)
+            self.assertTrue(old_file.exists())
+            out = self.run_target("agent-leftovers")
+        self.assertEqual(out["summary"]["done"], 1, out)
+        self.assertFalse(old_file.exists())
+        for kept in (fresh_file, dotfile, env_file, lock_file, pid_file, sock_file, open_file, hard_target, hard_link, sym_link, sym_target):
+            self.assertTrue(kept.exists(), f"should keep {kept}")
+
+    def test_loose_temp_file_swapped_after_plan_is_skipped(self):
+        target = self.put(self.sharedtmp, "swapped.bin", b"old-bytes")
+        self.age(target, 2)
+        entries = clean.clean_extra_entries({"agent-leftovers"}, [])
+        batch = [e for e in entries if e.get("kind") == "temp-file-batch"][0]
+        target.write_bytes(b"new-bytes-written-after-plan")
+        with clean.reap_cleanup_owner("clean"):
+            clean.clean_act(batch, "fixture-swap", 7)
+        self.assertTrue(target.exists())
+        self.assertEqual(batch.get("removedCount"), 0)
+
+    def test_temp_root_nested_git_removes_clean_pushed_and_keeps_dirty_unpushed_and_stashed(self):
+        remote = self.tmp / "remote.git"
+        subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
+        def make_clone(folder_name: str):
+            parent = self.sharedtmp / folder_name
+            repo = parent / "repo"
+            subprocess.run(["git", "clone", str(remote), str(repo)], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
+            return parent, repo
+        # Seed remote with one commit first.
+        seed_parent, seed_repo = make_clone("seed-clean")
+        (seed_repo / "README.md").write_text("hello\n")
+        subprocess.run(["git", "-C", str(seed_repo), "add", "README.md"], check=True)
+        subprocess.run(["git", "-C", str(seed_repo), "commit", "-m", "init"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(seed_repo), "push", "-u", "origin", "HEAD"], check=True, capture_output=True)
+
+        dirty_parent, dirty_repo = make_clone("dirty-clone")
+        (dirty_repo / "README.md").write_text("modified\n")
+
+        unpushed_parent, unpushed_repo = make_clone("unpushed-clone")
+        (unpushed_repo / "extra.txt").write_text("local commit\n")
+        subprocess.run(["git", "-C", str(unpushed_repo), "add", "extra.txt"], check=True)
+        subprocess.run(["git", "-C", str(unpushed_repo), "commit", "-m", "local"], check=True, capture_output=True)
+
+        stashed_parent, stashed_repo = make_clone("stashed-clone")
+        (stashed_repo / "README.md").write_text("stash me\n")
+        subprocess.run(["git", "-C", str(stashed_repo), "stash"], check=True, capture_output=True)
+
+        # Second local branch with an unpushed commit while HEAD stays on the pushed default branch -> MUST stay.
+        branch_parent, branch_repo = make_clone("other-branch-unpushed")
+        subprocess.run(["git", "-C", str(branch_repo), "checkout", "-b", "side-wip"], check=True, capture_output=True)
+        (branch_repo / "wip.txt").write_text("unpushed branch work\n")
+        subprocess.run(["git", "-C", str(branch_repo), "add", "wip.txt"], check=True)
+        subprocess.run(["git", "-C", str(branch_repo), "commit", "-m", "wip"], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(branch_repo), "checkout", "-"], check=True, capture_output=True)
+
+        for p in (seed_parent, dirty_parent, unpushed_parent, stashed_parent, branch_parent):
+            self.age(p, 2)
+        out = self.run_target("agent-leftovers")
+        self.assertFalse(seed_parent.exists(), out)
+        self.assertTrue(dirty_parent.exists(), out)
+        self.assertTrue(unpushed_parent.exists(), out)
+        self.assertTrue(stashed_parent.exists(), out)
+        self.assertTrue(branch_parent.exists(), out)
+
+    def test_temp_root_protected_leaf_keeps_folder_and_reaps_clean_regenerable_child(self):
+        deploy = self.sharedtmp / "deploy-tmp"
+        self.put(deploy, "package.json", b'{"name":"demo"}')
+        wrangler = self.put(deploy, ".wrangler/state.db", b"keep-me")
+        nm_clean = self.put(deploy, "node_modules/pkg/index.js", b"export {}")
+        # Second folder where node_modules itself holds a protected .env file -> must stay.
+        deploy2 = self.sharedtmp / "deploy-protected-nm"
+        self.put(deploy2, "package.json", b'{"name":"demo2"}')
+        self.put(deploy2, ".wrangler/state.db", b"keep-me")
+        nm_env = self.put(deploy2, "node_modules/.env", b"SECRET=1")
+        # Third folder is a git repo where node_modules is tracked -> must stay.
+        deploy3 = self.sharedtmp / "deploy-tracked-nm"
+        self.put(deploy3, "package.json", b'{"name":"demo3"}')
+        self.put(deploy3, ".wrangler/state.db", b"keep-me")
+        tracked_nm = self.put(deploy3, "node_modules/pkg/index.js", b"tracked")
+        subprocess.run(["git", "init", str(deploy3)], check=True, capture_output=True)
+        subprocess.run(["git", "-C", str(deploy3), "config", "user.email", "t@example.com"], check=True)
+        subprocess.run(["git", "-C", str(deploy3), "config", "user.name", "Test"], check=True)
+        subprocess.run(["git", "-C", str(deploy3), "add", "package.json", "node_modules/pkg/index.js"], check=True)
+        subprocess.run(["git", "-C", str(deploy3), "commit", "-m", "track"], check=True, capture_output=True)
+        self.age(deploy, 2)
+        self.age(deploy2, 2)
+        self.age(deploy3, 2)
+        out = self.run_target("agent-leftovers")
+        self.assertTrue(deploy.exists(), out)
+        self.assertTrue(wrangler.exists(), out)
+        self.assertFalse((deploy / "node_modules").exists(), out)
+        self.assertTrue(deploy2.exists(), out)
+        self.assertTrue(nm_env.exists(), out)
+        self.assertTrue(deploy3.exists(), out)
+        self.assertTrue(tracked_nm.exists(), out)
+        tracked_item = [i for i in out["items"] if i.get("path", "").endswith("deploy-tracked-nm/node_modules")]
+        self.assertEqual(len(tracked_item), 1, out["items"])
+        self.assertEqual(tracked_item[0].get("keep"), "tracked-in-git:node_modules", tracked_item[0])
+
     def test_abandoned_browser_code_sign_clones_go_and_an_open_one_stays(self):
         old = self.put(self.clones, "code_sign_clone.AAAA/Browser.app/Contents/binary").parents[2]
         open_ = self.put(self.clones, "code_sign_clone.BBBB/Browser.app/Contents/binary").parents[2]
