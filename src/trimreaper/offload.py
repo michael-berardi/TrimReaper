@@ -177,10 +177,10 @@ def volume_ready(root: Path) -> str | None:
 
 def tree_stats(path: Path) -> dict:
     """Entries, bytes, newest change (mtime/ctime), newest read (atime of a regular file outside `.git` metadata, which
-    this tool's own git probes read) and the git repositories (folders holding a `.git` entry) of a tree; never follows
-    links. `complete` False when a bound hit."""
+    this tool's own git probes read), the git repositories (folders holding a `.git` entry) and any non-copyable special
+    file (socket, FIFO, device node) of a tree; never follows links. `complete` False when a bound hit."""
     start, entries, size, newest, read = time.time(), 0, 0, 0.0, 0.0
-    stack, complete, repos = [(str(path), False)], True, []
+    stack, complete, repos, special = [(str(path), False)], True, [], None
     while stack:
         current, metadata = stack.pop()
         try:
@@ -198,12 +198,18 @@ def tree_stats(path: Path) -> dict:
                         if git and not metadata:
                             repos.append(current)
                         stack.append((entry.path, metadata or git))
+            elif stat.S_ISSOCK(info.st_mode):
+                special = special or "socket"
+            elif stat.S_ISFIFO(info.st_mode):
+                special = special or "fifo"
+            elif stat.S_ISBLK(info.st_mode) or stat.S_ISCHR(info.st_mode):
+                special = special or "device"
         except OSError:
             complete = False
         if entries > WALK_ENTRIES or time.time() - start > WALK_SECONDS:
             complete = False
             break
-    return {"entries": entries, "bytes": size, "newest": newest, "read": read, "repos": repos, "complete": complete}
+    return {"entries": entries, "bytes": size, "newest": newest, "read": read, "repos": repos, "special": special, "complete": complete}
 
 
 def changed_entry(info: os.stat_result) -> float:
@@ -323,7 +329,11 @@ def git_in_use(repo: str, gone_ok: bool = False) -> str | None:
 
 
 def git_refusal(path: Path, stats: dict, gone_ok: bool = False) -> str | None:
-    """The first repository at or under `path` that is work in progress, named with its place in the folder."""
+    """The first repository at or under `path` that is work in progress, named with its place in the folder.
+    A directory that carries a valid CACHEDIR.TAG (and is not itself a git repository) is a tool-managed cache: clean
+    nested upstream checkouts without a tracking upstream (such as package-manager caches) are not user work in
+    progress, while uncommitted local edits (`git-dirty:`) are still honoured."""
+    tagged_cache = not os.path.lexists(path / ".git") and core.reap_cachedir_tagged(str(path))
     repos = stats.get("repos")
     if repos is None:  # stats from elsewhere: look for repositories now
         repos = [str(path)] if os.path.lexists(path / ".git") else []
@@ -332,6 +342,8 @@ def git_refusal(path: Path, stats: dict, gone_ok: bool = False) -> str | None:
     for repo in sorted(repos):
         why = git_in_use(repo, gone_ok)
         if why:
+            if tagged_cache and why.startswith("git-unpushed:"):
+                continue
             place = os.path.relpath(repo, path)
             return why if place == "." else f"{why} ({place})"
     return None
@@ -543,6 +555,8 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
             return held
     if not stats["complete"]:
         return "walk-incomplete"
+    if stats.get("special"):
+        return f"special-file:{stats['special']}"
     job = job_of(item["owner"]) if item["jobs"] else None
     state = statuses.get(job) if job else None
     if job and state is None:

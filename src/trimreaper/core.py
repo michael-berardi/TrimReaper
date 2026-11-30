@@ -910,7 +910,9 @@ def reap_git_metadata_gate(repo: str, allow_alternates: bool = False) -> dict:
             raise ReapRefused("git-error:unsafe-metadata:grafts")
         return True
     repo = os.path.abspath(repo)
-    entry = owned_path(os.path.join(repo, ".git"))
+    dot_git = os.path.join(repo, ".git")
+    dot_git = reap_offload_hop(dot_git) or dot_git
+    entry = owned_path(dot_git)
     if stat.S_ISREG(os.lstat(entry).st_mode):
         pointer = read_small(entry).strip()
         if not pointer.startswith("gitdir: ") or "\n" in pointer:

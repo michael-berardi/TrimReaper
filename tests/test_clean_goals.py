@@ -279,7 +279,8 @@ class AutoGoals(unittest.TestCase):
         result = {"diskAfter": disk(88, 12), "goalMet": False, "remainingBytes": 8,
                   "summary": {"done": 1, "freedBytes": 999}, "errors": []}
         with mock.patch.object(clean, "disk_state", return_value=disk()), \
-                mock.patch.object(clean, "clean_pass", return_value=result):
+                mock.patch.object(clean, "clean_pass", return_value=result), \
+                mock.patch.object(clean, "clean_swap_report", lambda errors: None):
             clean.clean_auto(self.conn, self.policy, actions, errors, "release-1")
         self.assertEqual(actions[0]["freedBytes"], 2)
         self.assertEqual(actions[0]["remainingBytes"], 8)

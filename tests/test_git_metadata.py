@@ -102,14 +102,14 @@ class OffloadedGitdirBinding(Home):
         overflow = mock.patch.object(core, "reap_overflow_home", lambda: str(self.overflow))
         overflow.start()
         self.addCleanup(overflow.stop)
-        self.folder = Path(core.reap_agent_scratch_root()) / "analytics-fix" / "liberty-design-studio"
+        self.folder = Path(core.reap_agent_scratch_root()) / "client-fix" / "project-alpha"
         repo = self.folder / "base"
         repo.mkdir(parents=True)
         self.git(repo, "init", "-q", "-b", "main")
         (repo / "README.md").write_text("fixture\n")
         self.git(repo, "add", "-A")
         self.git(repo, "commit", "-qm", "init")
-        self.worktree = self.folder / "telemetry-lds"
+        self.worktree = self.folder / "feature-wt"
         self.git(repo, "worktree", "add", "-q", "--detach", str(self.worktree), "HEAD")
         self.assertEqual((self.worktree / ".git").read_text().strip(),
                          "gitdir: " + str(repo / ".git" / "worktrees" / self.worktree.name))

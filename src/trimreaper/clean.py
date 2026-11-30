@@ -308,11 +308,16 @@ def clean_scan(path: str, label: str, errors: list) -> list:
         return []
 
 
+def clean_error_once(errors: list, item: dict) -> None:
+    if item not in errors:
+        errors.append(item)
+
+
 def clean_directory(entry, label: str, errors: list) -> bool:
     try:
         return entry.is_dir(follow_symlinks=False)
     except OSError as error:
-        errors.append({"clean": label, "path": clean_tilde(entry.path), "error": clean_os_refusal(error)})
+        clean_error_once(errors, {"clean": label, "path": clean_tilde(entry.path), "error": clean_os_refusal(error)})
         return False
 
 
@@ -575,7 +580,7 @@ def clean_newest_change_walk(path: str, gitdir: str | None) -> float:
         try:
             with os.scandir(current) as entries:
                 for entry in entries:
-                    if reap_protected(entry.name) or entry.name in CLEAN_PROJECT_OUTPUTS or entry.name in CLEAN_IDLE_SKIP:
+                    if reap_protected(entry.name) or entry.name in CLEAN_PROJECT_OUTPUTS or (entry.name.startswith(".build-") and os.path.isfile(os.path.join(current, "Package.swift"))) or entry.name in CLEAN_IDLE_SKIP:
                         continue
                     seen += 1
                     if seen > CLEAN_IDLE_WALK_ENTRIES:
@@ -1160,6 +1165,15 @@ CLEAN_PROJECT_JOB_IDLE_HOURS = 6
 CLEAN_CODE_HOMES = ("dev", "Developer", "src", "code", "projects", "repos", "work", ".cache")
 
 
+def clean_output_manifests(name: str, outputs: dict) -> tuple | None:
+    """Manifest filenames required beside a regenerable output folder, or None when `name` is not a recognized output."""
+    if name in outputs:
+        return outputs[name]
+    if ".build" in outputs and name.startswith(".build-"):
+        return outputs[".build"]
+    return None
+
+
 def clean_project_outputs(errors: list, wide: bool = False) -> list[tuple[str, str]]:
     """Every regenerable dependency or output folder inside a repository in the code homes, with the repository it belongs to.
     `wide` (the ladder's rungs) adds `dist` and `build`, which a project may commit: they go only when git ignores and tracks none
@@ -1167,8 +1181,8 @@ def clean_project_outputs(errors: list, wide: bool = False) -> list[tuple[str, s
     outputs = {**CLEAN_PROJECT_OUTPUTS, **(CLEAN_WIDE_OUTPUTS if wide else {})}
     found = []
     for path, repo in clean_repo_walk(errors, frozenset(outputs), "project-dependencies"):
-        manifests = outputs[os.path.basename(path)]
-        if not manifests or any(os.path.isfile(os.path.join(os.path.dirname(path), m)) for m in manifests):
+        manifests = clean_output_manifests(os.path.basename(path), outputs)
+        if manifests is not None and (not manifests or any(os.path.isfile(os.path.join(os.path.dirname(path), m)) for m in manifests)):
             found.append((path, repo))
     known = {path for path, _ in found}
     found.extend(pair for pair in clean_job_outputs(errors, outputs) if pair[0] not in known)
@@ -1252,7 +1266,7 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
             for entry in entries:
                 if not clean_directory(entry, label, errors) or reap_protected(entry.name):
                     continue
-                if entry.name in wanted:
+                if entry.name in wanted or (".build" in wanted and entry.name.startswith(".build-")):
                     if in_repo:
                         found.add((entry.path, repo))
                     continue
@@ -1322,23 +1336,26 @@ def clean_job_outputs(errors: list, outputs: dict) -> list[tuple[str, str]]:
         folder, depth, repo = stack.pop()
         if depth > REAP_MAX_DEPTH or any(reap_protected(part) for part in Path(folder).parts):
             continue
+        if os.path.lexists(folder) and not os.access(folder, os.R_OK | os.X_OK):
+            clean_error_once(errors, {"clean": "project-dependencies", "error": clean_tilde(folder) + ":PermissionError:EACCES"})
+            continue
         try:
             with os.scandir(folder) as scan:
                 entries = list(scan)
         except OSError as error:
-            errors.append({"clean": "project-dependencies", "error": clean_tilde(folder) + ":" + reap_named(error)})
+            clean_error_once(errors, {"clean": "project-dependencies", "error": clean_tilde(folder) + ":" + reap_named(error)})
             continue
         count += len(entries)
         if count > CLEAN_RUST_SCAN_ENTRIES:
-            errors.append({"clean": "project-dependencies", "error": f"discovery-incomplete: more than {CLEAN_RUST_SCAN_ENTRIES} entries in job folders"})
+            clean_error_once(errors, {"clean": "project-dependencies", "error": f"discovery-incomplete: more than {CLEAN_RUST_SCAN_ENTRIES} entries in job folders"})
             break
         if any(e.name == ".git" and not e.is_symlink() for e in entries):
             repo = folder
         for entry in entries:
             if reap_protected(entry.name) or not clean_directory(entry, "project-dependencies", errors):
                 continue
-            if entry.name in outputs:
-                manifests = outputs[entry.name]
+            manifests = clean_output_manifests(entry.name, outputs)
+            if manifests is not None:
                 if repo and (not manifests or any(os.path.isfile(os.path.join(folder, m)) for m in manifests)):
                     found.append((entry.path, repo))
             elif entry.name not in CLEAN_JOB_OUTPUT_SKIP:
@@ -1416,13 +1433,16 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
             if folder in seen:
                 continue
             seen.add(folder)
+            if os.path.lexists(folder) and not os.access(folder, os.R_OK | os.X_OK):
+                clean_error_once(errors, {"clean": "tagged-caches", "path": clean_tilde(folder), "error": "unreadable:PermissionError:EACCES"})
+                continue
             try:
                 with os.scandir(folder) as scan:
                     entries = list(scan)
             except FileNotFoundError:
                 continue  # removed by its owner since it was listed (a shared temp folder churns): nothing to find, nothing refused
             except OSError as error:
-                errors.append({"clean": "tagged-caches", "path": clean_tilde(folder), "error": clean_os_refusal(error)})
+                clean_error_once(errors, {"clean": "tagged-caches", "path": clean_tilde(folder), "error": clean_os_refusal(error)})
                 continue
             count += len(entries)
             scanned += len(entries)
@@ -2840,6 +2860,41 @@ def clean_vm_status(profile: str) -> str | None:
     return None
 
 
+def clean_vm_orphan_disks() -> list[dict]:
+    """Colima `_disks/colima*` directories whose matching instance folder under `_lima/` no longer exists."""
+    lima = os.path.join(clean_colima_home(), "_lima")
+    disks_root = os.path.join(lima, "_disks")
+    found = []
+    if os.path.islink(lima) or os.path.islink(disks_root):
+        return found
+    try:
+        entries = [e for e in os.scandir(disks_root) if e.is_dir(follow_symlinks=False)
+                   and (e.name == "colima" or e.name.startswith("colima-"))]
+    except OSError:
+        return found
+    for entry in sorted(entries, key=lambda e: e.name):
+        if os.path.lexists(os.path.join(lima, entry.name)) or os.path.lexists(os.path.join(entry.path, "in_use_by")):
+            continue
+        allocated, logical, disk_paths = 0, 0, []
+        try:
+            with os.scandir(entry.path) as files:
+                for f in files:
+                    try:
+                        info = f.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISREG(info.st_mode):
+                        disk_paths.append(f.path)
+                        allocated += info.st_blocks * 512
+                        logical += info.st_size
+        except OSError:
+            continue
+        if disk_paths:
+            profile = "default" if entry.name == "colima" else entry.name[len("colima-"):]
+            found.append({"profile": profile, "path": entry.path, "disks": disk_paths, "bytes": allocated, "logicalBytes": logical})
+    return found
+
+
 def clean_vm_inventory() -> list[dict]:
     found = []
     for vm in clean_vm_disks():
@@ -2851,6 +2906,10 @@ def clean_vm_inventory() -> list[dict]:
                                        "note": "only for a VM that is stopped: it is started, pruned (unused images, unused volumes "
                                                "and their data, build cache), trimmed (the step that returns the blocks to the Mac) and stopped"},
                       "note": "the disk file keeps blocks the VM freed until the guest trims them"})
+    for orphan in clean_vm_orphan_disks():
+        found.append({"kind": "vm-disk-orphan", "name": "colima:" + orphan["profile"], "path": orphan["path"], "bytes": orphan["bytes"],
+                      "logicalBytes": orphan["logicalBytes"], "sizeComplete": True, "running": False, "orphaned": True,
+                      "note": "orphaned Colima disk with no matching VM instance under _lima/; verify no profile needs it before removing"})
     return found
 
 

@@ -44,6 +44,7 @@ class Home(unittest.TestCase):
                       # nor this machine's shared and per-user temp/cache folders (a tick scanned the real /var/folders and failed on macOS-owned EPERM folders)
                       mock.patch.object(clean, "clean_temp_roots", lambda hours=None: []),
                       mock.patch.object(clean, "clean_darwin_cache_dir", lambda: None),
+                      mock.patch.object(clean, "clean_swap_report", lambda errors: None),
                       mock.patch.object(clean, "disk_state", lambda: {"path": str(self.tmp), "usedPercent": 50, "freeBytes": 10 ** 12})):
             patch.start()
             self.addCleanup(patch.stop)

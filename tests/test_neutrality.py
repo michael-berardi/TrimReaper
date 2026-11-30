@@ -24,8 +24,7 @@ MODEL_CHOICE = re.compile(
 # Case-insensitive: a lowercase handle (e.g. a GitHub owner in a URL) must not
 # slip past a capitalized pattern name.
 PERSONAL = re.compile(
-    r"\b(?:Mike|Berardi|Felix|Mouseia|Liberty Design|"
-    r"libertydesign)\b|/Users/[a-z]|overseer(?!-reap-archive\")",
+    r"\b(?:Mike|Berardi|Felix|Mouseia|liberty[\s_.-]*design)\b|/Users/[a-z]|overseer(?!-reap-archive\")",
     re.IGNORECASE,
 )
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.26.2 (2026-11-30)
+
+- **Offload refuses non-copyable special files before copying.** Folders containing Unix domain sockets, FIFOs or device nodes now stay with `special-file:<kind>` during planning instead of copying to the overflow volume and failing signature verification on every pass.
+- **Offload skips clean `git-unpushed` checkouts inside `CACHEDIR.TAG` tool caches.** A directory that carries a valid `CACHEDIR.TAG` and is not itself a git repository (such as a package-manager cache holding upstream git checkouts) is no longer blocked by `git-unpushed` on clean nested cache checkouts; uncommitted edits (`git-dirty:`), open-handle and quiet-window gates still apply.
+- **Verified offload `.git` symlinks pass `reap_git_metadata_gate`.** Repositories whose `.git` (or an ancestor folder) was moved to the verified overflow mirror by an earlier offload pass resolve through `reap_offload_hop` instead of failing closed as `git-error:unsafe-metadata:symlink`; arbitrary or foreign `.git` symlinks still fail closed.
+- **Custom SwiftPM `.build-*` output directories.** `project-dependencies` now discovers `.build-*` build directories sitting beside `Package.swift` under the same git-ignored, untracked, idle and open-handle gates as `.build`.
+- **Clean non-traversable directory reporting and orphaned Colima VM disks.** Directories missing execute permission (`0600`) record a single deduplicated unreadable error per directory instead of repeating per-child `PermissionError:EACCES` across rungs, and `clean_vm_inventory` (and `audit`) now surfaces orphaned `_lima/_disks/colima-*` disk directories whose VM instance folder is gone.
+
 ## 0.26.1 (2026-11-26)
 
 - **Regenerable output in agent scratch and job folders has its own quiet window.** `rust-build-output` and `project-dependencies` inside an agent-scratch or job folder waited for the whole folder's evidence window, so one note changed that day kept every Cargo debug tree and `node_modules` in it; a manual pass on the operator machine removed 25 GB TrimReaper had kept that way. They now need only that no live job claims the folder, nothing holds it, the git proofs pass, and the output itself has been quiet 2 hours (30 minutes at or above `cleanEmergencyPercent`). Evidence, reports and other job files keep the full window.
