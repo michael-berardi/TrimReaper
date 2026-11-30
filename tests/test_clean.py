@@ -7,9 +7,11 @@ import contextlib
 import json
 import os
 import plistlib
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from unittest import mock
@@ -233,6 +235,57 @@ class Debris(Home):
         self.assertTrue(user_mid.exists())
         self.assertTrue(system.exists())
         self.assertEqual(out["summary"]["done"], 2, out)
+
+    def test_real_shared_tmp_direct_children_remove_without_system_root_refusal(self):
+        shared = Path(os.path.realpath("/tmp"))
+        leftover = Path(tempfile.mkdtemp(prefix="trimreaper-test-leftover-", dir=shared))
+        publish = Path(tempfile.mkdtemp(prefix="oss-leaks-trimreaper-test-", dir=shared))
+        try:
+            (leftover / "data").write_bytes(b"leftover")
+            (publish / "data").write_bytes(b"publish")
+            self.age(leftover, 2)
+            self.age(publish, 1)
+            for name, target, hours in (("agent-leftovers", leftover, 24), ("temp-build-caches", publish, 1)):
+                entry = {"name": name, "kind": "debris", "path": str(target), "root": str(shared), "paths": [str(target)], "idleHours": hours}
+                with clean.reap_cleanup_owner("clean"):
+                    clean.clean_act(entry, "fixture-shared-tmp", 7)
+                self.assertEqual(entry.get("outcome"), "removed", entry)
+                self.assertFalse(target.exists())
+        finally:
+            shutil.rmtree(leftover, ignore_errors=True)
+            shutil.rmtree(publish, ignore_errors=True)
+
+    def test_real_shared_tmp_refuses_non_temp_rules_nested_paths_system_names_and_foreign_uid(self):
+        shared = Path(os.path.realpath("/tmp"))
+        sample = Path(tempfile.mkdtemp(prefix="trimreaper-test-vet-", dir=shared))
+        nested = sample / "child"
+        nested.mkdir()
+        try:
+            # Non-temp rules (worktrees, project-dependencies, etc.) must still be refused on /tmp.
+            for bad in (
+                {"name": "worktrees", "kind": "worktree", "path": str(sample)},
+                {"name": "project-dependencies", "kind": "debris", "path": str(sample)},
+                {"name": "agent-leftovers", "kind": "debris", "path": str(nested)},
+                {"name": "agent-leftovers", "kind": "debris", "path": str(shared / "com.apple.test")},
+                {"name": "temp-build-caches", "kind": "debris", "path": str(sample)},
+            ):
+                with self.assertRaisesRegex(clean.ReapRefused, "allowed-root-encloses-system-root"):
+                    clean.clean_vet_root(bad, str(shared), bad["path"])
+            # The per-user Claude sessions root in /tmp stays refused even for agent-leftovers.
+            claude_root = str(shared / f"claude-{os.getuid()}")
+            with self.assertRaisesRegex(clean.ReapRefused, "claude-sessions-root"):
+                clean.clean_vet_root({"name": "agent-leftovers", "kind": "debris", "path": claude_root}, str(shared), claude_root)
+            # Foreign-owned directory in /tmp must be refused.
+            real_lstat = os.lstat
+            fake_stat = mock.Mock(st_mode=real_lstat(sample).st_mode, st_uid=os.getuid() + 1)
+            with mock.patch.object(clean.os, "lstat", side_effect=lambda p: fake_stat if p == str(sample) else real_lstat(p)):
+                with self.assertRaisesRegex(clean.ReapRefused, "not-owned-by-user"):
+                    clean.clean_vet_root({"name": "agent-leftovers", "kind": "debris", "path": str(sample)}, str(shared), str(sample))
+            # Core reap_vet_root itself remains strict for /tmp.
+            with self.assertRaisesRegex(clean.ReapRefused, "allowed-root-encloses-system-root"):
+                clean.reap_vet_root(str(shared))
+        finally:
+            shutil.rmtree(sample, ignore_errors=True)
 
     def test_abandoned_browser_code_sign_clones_go_and_an_open_one_stays(self):
         old = self.put(self.clones, "code_sign_clone.AAAA/Browser.app/Contents/binary").parents[2]

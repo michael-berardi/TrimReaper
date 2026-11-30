@@ -1818,6 +1818,8 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
         clean_stale_tree(path, entry.get("idleHours", CLEAN_DEV_CACHE_IDLE_HOURS), fresh=table is None)
         clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
     elif kind == "agent-leftovers":
+        if os.lstat(path).st_uid != os.getuid():
+            raise ReapRefused("not-owned-by-user")
         clean_stale_tree(path, entry.get("idleHours", 6), fresh=table is None)
     elif kind == "browser-clones":
         info = os.lstat(path)
@@ -3160,11 +3162,40 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
     clean_receipt("result", entry, run_id, outcome=outcome, dfDeltaBytes=entry["dfDeltaBytes"], colimaTrim=entry.get("colimaTrim"))
 
 
+def clean_vet_root(entry: dict, root: str, path: str) -> None:
+    """Vet the removal root. System parents (including `/tmp` and `/private/tmp`) stay refused by `reap_vet_root` for
+    every general rule, config root, and worktree; the sole exception is a direct, user-owned child of the shared system
+    temp directory planned by `agent-leftovers` or `temp-build-caches`, which still passes the full inode fence,
+    protected-leaf check, stale-tree gate, and open-handle probe."""
+    shared = os.path.realpath("/tmp")
+    name = entry.get("name")
+    base = os.path.basename(path)
+    if (entry.get("kind") == "debris"
+            and name in ("agent-leftovers", "temp-build-caches")
+            and root == shared
+            and reap_canon(root) == root
+            and reap_canon(path) == path
+            and os.path.dirname(path) == root
+            and not reap_protected(base)
+            and not CLEAN_TEMP_SYSTEM.match(base)):
+        if name == "temp-build-caches" and not CLEAN_TEMP_BUILD.match(base):
+            raise ReapRefused("allowed-root-encloses-system-root")
+        if name == "agent-leftovers" and reap_fold(path) == reap_fold(os.path.join(shared, f"claude-{os.getuid()}")):
+            raise ReapRefused("claude-sessions-root")
+        info = os.lstat(path)
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+            raise ReapRefused("not-a-real-directory")
+        if info.st_uid != os.getuid():
+            raise ReapRefused("not-owned-by-user")
+        return
+    reap_vet_root(root)
+
+
 def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, last_look) -> None:
     """The engine's guarded removal of one folder below `root`: fence, identities of the protected names beside it, a durable
     plan, the last look, the descriptor-relative removal, and a result receipt. Raises ReapRefused before the plan."""
     path = entry["path"]
-    reap_vet_root(root)
+    clean_vet_root(entry, root, path)
     if path == root or not reap_inside(path, root):
         raise ReapRefused("outside-root")
     fence = reap_fence(path, root)

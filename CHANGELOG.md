@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.26.5 (2026-11-30)
+
+- **Shared `/tmp` leftovers and temp build caches actually remove instead of refusing with `allowed-root-encloses-system-root`.** `clean_temp_roots()` scans `os.path.realpath("/tmp")` (`/private/tmp` on macOS, `/tmp` on Linux) for `agent-leftovers` and `temp-build-caches`, but `clean_remove_folder` passed that shared temp root directly to `reap_vet_root`, which unconditionally refused it because `/tmp` and `/private/tmp` are listed in `REAP_SYSTEM_PARENTS`. `reap_vet_root` remains strict for all configured roots, worktrees, and general rules; `clean_vet_root` now admits only a direct, non-symlink, user-owned, non-system child of `os.path.realpath("/tmp")` planned by `agent-leftovers` or `temp-build-caches`, while keeping the full inode fence, protected-leaf check, fresh ownership check, stale-tree gate, and open-handle probe.
+
 ## 0.26.4 (2026-11-30)
 
 - **Internal-disk `topBlockers` excludes external overflow-volume retention.** `clean_blockers` previously folded `overflow-retention` entries (living on the external overflow volume) into the system-disk `topBlockers` summary, letting external `within-archiveExpiryDays` totals dominate the system-disk report even though zero of those bytes sat on the internal volume. Full and steady passes now exclude `overflow-retention` from `topBlockers`, while explicit `--only overflow-retention` passes continue to report them.
