@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.26.3 (2026-11-30)
+
+- **Offload never moves tracked content out of a git checkout.** With `keepFolder`, a live git worktree that is itself the kept folder (an agent-scratch worktree) had its tracked subfolders offloaded as children: the clean/pushed check looked only for repositories inside the moved folder, not the checkout around it. Git then read every tracked file behind the new symlink as deleted (`beyond a symbolic link`), and a live translation worktree lost 24 000 files from its index on 2026-11-30. A child that holds files its enclosing checkout tracks now stays (`tracked-in-checkout:<repo>`, or `tracked-in-checkout:unproven:<cause>` when that cannot be proved); ignored output such as `node_modules` may still move.
+
 ## 0.26.2 (2026-11-30)
 
 - **Offload refuses non-copyable special files before copying.** Folders containing Unix domain sockets, FIFOs or device nodes now stay with `special-file:<kind>` during planning instead of copying to the overflow volume and failing signature verification on every pass.

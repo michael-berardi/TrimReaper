@@ -538,6 +538,33 @@ def fixture_refusal(path: Path) -> str | None:
     return None
 
 
+def enclosing_checkout_refusal(path: Path, parent: Path | None) -> str | None:
+    """`tracked-in-checkout:<repo>` when `path` sits inside a git checkout (a `.git` entry in the kept folder or an
+    ancestor up to it) and holds files that checkout tracks. Moving such a folder replaces tracked content with a symlink,
+    which git reads as every file deleted (`beyond a symbolic link`): a live worktree's corpus was offloaded that way on
+    2026-11-30. Only a child whose content git does not track (ignored build output, dependencies) may move; when the
+    check cannot be proved the folder stays."""
+    if parent is None:
+        return None
+    repo = None
+    for folder in [path.parent, *path.parent.parents]:
+        if os.path.lexists(folder / ".git"):
+            repo = folder
+            break
+        if folder == parent or folder == parent.parent:
+            break
+    if repo is None:
+        return None
+    rel = os.path.relpath(path, repo)
+    try:
+        code, out = core.reap_git(str(repo), "ls-files", "-z", "--", rel)
+    except core.ReapRefused as refused:
+        return f"tracked-in-checkout:unproven:{refused}"
+    if code != 0:
+        return f"tracked-in-checkout:unproven:ls-files-exit-{code}"
+    return f"tracked-in-checkout:{repo.name}" if out.strip("\0").strip() else None
+
+
 def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) -> str | None:
     path = item["path"]
     if path.is_symlink():
@@ -555,6 +582,9 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
             return held
     if not stats["complete"]:
         return "walk-incomplete"
+    tracked = enclosing_checkout_refusal(path, item.get("parent"))
+    if tracked:
+        return tracked
     if stats.get("special"):
         return f"special-file:{stats['special']}"
     job = job_of(item["owner"]) if item["jobs"] else None

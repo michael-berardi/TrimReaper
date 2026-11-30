@@ -488,6 +488,22 @@ class InUse(Base):
         self.assertTrue(self.wt.is_symlink())
         self.assertEqual((self.wt / "README.md").read_text(), "hello\n")
 
+    def test_tracked_subfolder_of_a_worktree_kept_folder_stays(self):
+        # 2026-11-30: a live worktree under agent scratch is itself the kept folder; its tracked subfolders are children
+        # and moving one makes git read every tracked file in it as deleted.
+        live = self.base / "live-fix"
+        self.git(self.app, "worktree", "add", "-q", "-b", "live-1", str(live))
+        self.git(live, "push", "-q", "-u", "origin", "live-1")
+        self.put(live, "corpus/work.md")
+        self.git(live, "add", "corpus/work.md")
+        self.git(live, "commit", "-q", "-m", "corpus")
+        self.git(live, "push", "-q")
+        self.put(live, "node_modules/dep/index.js")  # ignored dependency tree (clone() ignores node_modules/): may move
+        _, kept = self.run_pass()
+        self.assertFalse((live / "corpus").is_symlink())
+        self.assertEqual(kept["live-fix/corpus"], "tracked-in-checkout:live-fix")
+        self.assertNotIn("live-fix/node_modules", kept)
+
     def test_uncommitted_change_keeps_the_worktree(self):
         (self.wt / "README.md").write_text("half done\n")
         out, kept = self.run_pass()
