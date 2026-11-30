@@ -36,6 +36,7 @@ number (J-0042) from each child's name and asks `jobStatusCommand`, which prints
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
@@ -44,6 +45,7 @@ import stat
 import subprocess
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 from . import clean, core, host
@@ -640,11 +642,36 @@ def signature(path: Path) -> list:
     return rows
 
 
+@contextmanager
+def offload_lock():
+    """Non-blocking exclusive flock serializing live `offload_pass` runs so two concurrent offload processes
+    (e.g. a manual run and a scheduled coordinator run) can never race on `.partial` or `.superseded-*` swaps."""
+    lock_dir = host.state_dir()
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    lock_path = lock_dir / "offload.lock"
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    acquired = False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            acquired = True
+        except BlockingIOError:
+            acquired = False
+        yield acquired
+    finally:
+        if acquired:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     path, dest = item["path"], item["dest"]
     if dry_run:
         return {"path": str(path), "to": str(dest), "bytes": item["bytes"], "moved": False, "reads": item.get("reads")}
-    partial = dest.parent / f".offload-{dest.name}.partial"
+    partial = dest.parent / f".offload-{dest.name}.{os.getpid()}.partial"
     core.reap_receipt({"kind": "offload-plan", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
     copy_tree(path, partial)
     if signature(path) != signature(partial):
@@ -677,6 +704,11 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     if active:  # the copy can take minutes: look at the kept folder again before the original is swapped
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"{path} was not moved, the kept folder became active during the copy ({active})")
+    if os.path.islink(path):
+        shutil.rmtree(partial, ignore_errors=True)
+        raise host.HostError(f"{path} was already offloaded concurrently; nothing was moved")
+    if not os.path.lexists(partial):
+        raise host.HostError(f"partial copy {partial} missing before swap; nothing was moved")
     if os.path.lexists(dest):
         # A home symlink can be replaced by a real folder of the same name. That folder is the only copy left in home;
         # the overflow folder is the older copy. Never delete it: set it aside under a dot name (mirrors_of skips
@@ -786,6 +818,15 @@ def regen_first(items: list, statuses: dict, dry_run: bool, now: float, only: st
 
 
 def offload_pass(dry_run: bool = False, limit_bytes: int | None = None, only: str | None = None, everything: bool = False) -> dict:
+    if dry_run:
+        return _offload_pass_body(True, limit_bytes, only, everything)
+    with offload_lock() as acquired:
+        if not acquired:
+            return {"skipped": "offload-busy: another trimreaper offload pass is running", "moved": [], "kept": [], "errors": []}
+        return _offload_pass_body(False, limit_bytes, only, everything)
+
+
+def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None, everything: bool) -> dict:
     cfg = settings()
     if not cfg:
         return {"skipped": "offload is not configured (config key `offload`)", "moved": [], "kept": [], "errors": []}

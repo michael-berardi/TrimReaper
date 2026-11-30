@@ -393,3 +393,42 @@ class OverflowRetention(Home):
         self.age(job, 2)
         out = self.clean(dry=True)
         self.assertIn("within-archiveExpiryDays", [b["reason"] for b in out["topBlockers"]])
+
+    def test_offload_pass_skips_when_exclusive_lock_held(self):
+        import fcntl
+        from trimreaper import host
+        lock_dir = host.state_dir()
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(lock_dir / "offload.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            out = offload.offload_pass(dry_run=False)
+            self.assertTrue(str(out.get("skipped") or "").startswith("offload-busy:"), out)
+            self.assertEqual(out.get("moved"), [])
+        finally:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+    def test_move_one_refuses_to_supersede_when_source_became_symlink(self):
+        import shutil
+        src = self.home / "cold-race"
+        dest = self.overflow / "home" / "cold-race"
+        self.put(src, "file.txt", b"hello")
+        self.age(src, 2)
+        stats = offload.tree_stats(src)
+        item = {"path": src, "dest": dest, "owner": "cold-race", "quiet": 60, "bytes": stats["bytes"], "stats": stats, "reads": "recorded"}
+        def race_before_swap(*_args, **_kwargs):
+            # Simulate a concurrent offload winning the swap right before our os.path.lexists(dest) check.
+            offload.copy_tree(src, dest)
+            shutil.rmtree(src)
+            os.symlink(dest, src)
+            return None
+        with mock.patch.object(offload, "parent_active", side_effect=race_before_swap), \
+             mock.patch.object(offload.core, "reap_process_table", return_value={"files": [], "commands": []}), \
+             mock.patch.object(offload.core, "reap_holders", return_value=None):
+            with self.assertRaisesRegex(host.HostError, "already offloaded concurrently"):
+                offload.move_one(item, dry_run=False)
+        self.assertTrue(src.is_symlink())
+        self.assertTrue(dest.is_dir())
+        self.assertTrue((dest / "file.txt").exists())
+        self.assertEqual(list(dest.parent.glob(".offload-*")), [])

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.1 (2026-11-30)
+
+- **Serialize concurrent `offload` passes with an exclusive lock and guard against symlink races.** Two overlapping `trimreaper offload` runs (for example a manual pass alongside a scheduled pass) could previously collide on the same `.offload-<name>.partial` path and rename an already-linked destination to `.offload-<name>.superseded-*`, leaving dangling symlinks. Live `offload_pass` runs now take a non-blocking exclusive `flock` on `offload.lock` (`offload-busy` when another pass is active), `move_one` stages copies under a per-PID `.offload-<name>.<pid>.partial` path, and `move_one` refuses to supersede `dest` if `path` became a symlink or `partial` vanished before the swap.
+
 ## 0.27.0 (2026-11-30)
 
 - **Loose idle files in temp roots (`agent-leftovers`).** `agent-leftovers` now also reaps loose regular files sitting directly in `clean_temp_roots()` (`/tmp` or `$TMPDIR`) when they are user-owned, non-symlink, single-link (`st_nlink == 1`), not system/dotfile/protected names, idle at least 24 hours (72 hours in per-user `$TMPDIR`, never shortened below 24 hours on ladder rungs, checked with `max(mtime, ctime)`), and not held open or referenced by any live process. Removal re-verifies every file's identity (`dev`, `inode`, `size`, `mtime`, `ctime`) right before descriptor-relative `unlinkat` and records one summary receipt per root.
