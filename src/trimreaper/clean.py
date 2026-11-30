@@ -3555,12 +3555,16 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
     return out
 
 
-def clean_blockers(entries: list[dict], jobs: dict | None = None) -> list[dict]:
+def clean_blockers(entries: list[dict], jobs: dict | None = None, *, include_overflow: bool = True) -> list[dict]:
     """What keeps the most bytes, by reason: the top ten, so a pass that frees nothing says why. `jobs` is the job sweep's own view
-    ({reason: {"items", "bytes"}}): a job it could not touch counts once, with the bytes its last audit sized."""
+    ({reason: {"items", "bytes"}}): a job it could not touch counts once, with the bytes its last audit sized. Overflow-volume
+    entries (`overflow-retention`) live on the external overflow drive, not the system disk, so full/steady passes exclude them
+    from internal-disk blockers while `--only overflow-retention` keeps them."""
     totals: dict = {}
     for entry in entries:
         if "keep" in entry:
+            if not include_overflow and entry.get("name") == "overflow-retention":
+                continue
             head = entry["keep"].split(":")[0].split(";")[0]
             found = totals.setdefault(head, {"reason": head, "items": 0, "bytes": 0})
             found["items"] += 1
@@ -3732,7 +3736,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                        "removedBytes": None if dry_run else removed_total, "freedBytes": freed,
                        "freedNote": ("removed more than the volume gained: other writers used the space meanwhile" if freed is not None and removed_total > 0 and freed < removed_total * 0.5
                                      else "nothing was removed; free space fell because other programs wrote" if freed is not None and freed < 0 and not removed_total else None)},
-           "rungs": reports, "topBlockers": clean_blockers(all_entries, jobs_kept), "byRule": clean_by_rule(all_entries, sorted(chosen)),
+           "rungs": reports, "topBlockers": clean_blockers(all_entries, jobs_kept, include_overflow=(only is not None and "overflow-retention" in chosen)), "byRule": clean_by_rule(all_entries, sorted(chosen)),
            "items": [clean_shown(e) for e in all_entries], "skippedRepos": skipped,
            "errors": errors + [{"clean": e["name"], "path": clean_tilde(e.get("path") or ""), "error": e["outcome"], "reason": e.get("reason")} for e in failed]}
     if dedupe_out is not None:

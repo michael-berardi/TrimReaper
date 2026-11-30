@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.26.4 (2026-11-30)
+
+- **Internal-disk `topBlockers` excludes external overflow-volume retention.** `clean_blockers` previously folded `overflow-retention` entries (living on the external overflow volume) into the system-disk `topBlockers` summary, letting external `within-archiveExpiryDays` totals dominate the system-disk report even though zero of those bytes sat on the internal volume. Full and steady passes now exclude `overflow-retention` from `topBlockers`, while explicit `--only overflow-retention` passes continue to report them.
+
 ## 0.26.3 (2026-11-30)
 
 - **Offload never moves tracked content out of a git checkout.** With `keepFolder`, a live git worktree that is itself the kept folder (an agent-scratch worktree) had its tracked subfolders offloaded as children: the clean/pushed check looked only for repositories inside the moved folder, not the checkout around it. Git then read every tracked file behind the new symlink as deleted (`beyond a symbolic link`), and a live translation worktree lost 24 000 files from its index on 2026-11-30. A child that holds files its enclosing checkout tracks now stays (`tracked-in-checkout:<repo>`, or `tracked-in-checkout:unproven:<cause>` when that cannot be proved); ignored output such as `node_modules` may still move.

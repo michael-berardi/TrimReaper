@@ -377,3 +377,19 @@ class OverflowRetention(Home):
     def test_rule_is_part_of_the_steady_pass(self):
         self.assertIn("overflow-retention", clean.CLEAN_STEADY_NAMES)
         self.assertIn("overflow-retention", clean.CLEAN_NAMES)
+
+    def test_overflow_retention_excluded_from_system_disk_top_blockers(self):
+        entries = [
+            {"name": "overflow-retention", "keep": "within-archiveExpiryDays:7", "bytes": 30_000_000_000},
+            {"name": "project-dependencies", "keep": "recent:2h", "bytes": 500_000_000},
+        ]
+        system_blockers = clean.clean_blockers(entries, include_overflow=False)
+        self.assertEqual([b["reason"] for b in system_blockers], ["recent"])
+        overflow_only = clean.clean_blockers(entries[:1], include_overflow=True)
+        self.assertEqual([b["reason"] for b in overflow_only], ["within-archiveExpiryDays"])
+        # End-to-end wiring: explicit --only overflow-retention includes overflow blockers.
+        job = self.mirror / "J-0102"
+        self.put(job, "report.md", b"x" * 16384)
+        self.age(job, 2)
+        out = self.clean(dry=True)
+        self.assertIn("within-archiveExpiryDays", [b["reason"] for b in out["topBlockers"]])
