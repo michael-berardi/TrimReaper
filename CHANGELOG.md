@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Faster metadata-only `status` / `status --items` audit scans.** Eliminated duplicate tree walks in `reap_item_strict` audit mode (sharing one descriptor-relative walk for `reap_protected_scan` + sizing, making `reap_vendored_templates` lazy on protected-leaf hit, reusing listing `idleProof`, and skipping redundant audit-mode TOCTOU re-walks while keeping every deletion/dry-run check intact), added ASCII fast paths to `reap_fold`/`reap_protected`/`reap_is_git`, used `DirEntry.stat(follow_symlinks=False)` in `reap_fd_walk`, `reap_metadata_size`, and `reap_git_clean_walk` with memoized ancestor checks, batched `git rev-parse` probes in `reap_git_repo_checks`, pre-folded `reap_process_table()`, and overlapped `lsof`/`ps` with bounded thread-pool `agent-scratch` auditing.
+
 ## 0.27.1 (2026-11-30)
 
 - **Serialize concurrent `offload` passes with an exclusive lock and guard against symlink races.** Two overlapping `trimreaper offload` runs (for example a manual pass alongside a scheduled pass) could previously collide on the same `.offload-<name>.partial` path and rename an already-linked destination to `.offload-<name>.superseded-*`, leaving dangling symlinks. Live `offload_pass` runs now take a non-blocking exclusive `flock` on `offload.lock` (`offload-busy` when another pass is active), `move_one` stages copies under a per-PID `.offload-<name>.<pid>.partial` path, and `move_one` refuses to supersede `dest` if `path` became a symlink or `partial` vanished before the swap.

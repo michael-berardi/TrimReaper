@@ -452,6 +452,8 @@ class ReapRefused(Exception):
 def reap_fold(name: str) -> str:
     """The comparison form of a name or path: APFS and HFS+ ignore case and normalisation, so `.Wrangler`, `.VERCEL` and
     `.ENV.local` are the protected entries too."""
+    if name.isascii():
+        return name.lower()
     return unicodedata.normalize("NFKC", name).casefold()
 
 
@@ -504,12 +506,21 @@ def reap_repo_templates(path: str, whole_clone: bool = False) -> frozenset:
 
 def reap_protected(name: str) -> bool:
     """Names the reaper never enters or deletes: local secrets, the Vercel project link/config and Wrangler state."""
-    name = reap_fold(name)
+    if name.isascii():
+        if not name or name[0] != ".":
+            return False
+        low = name.lower()
+        return low in REAP_PROTECTED_ROOTS or low.startswith(REAP_PROTECTED_PREFIXES)
+    name = unicodedata.normalize("NFKC", name).casefold()
     return name in REAP_PROTECTED_ROOTS or name.startswith(REAP_PROTECTED_PREFIXES)
 
 
 def reap_is_git(name: str) -> bool:
-    return reap_fold(name) == ".git"
+    if name == ".git":
+        return True
+    if name.isascii():
+        return len(name) == 4 and name.lower() == ".git"
+    return unicodedata.normalize("NFKC", name).casefold() == ".git"
 
 
 REAP_GIT_SCOPE = threading.local()  # .scope: a recorded fixture's proven Git folders; set only while fixture_remove_and_verify runs
@@ -645,43 +656,53 @@ def reap_fd_walk(top: str, visit, limit: int, deadline: float | None = None, inc
     if not stat.S_ISDIR(top_info.st_mode):
         raise ReapRefused("walk-root-not-a-directory")
     device, listed = top_info.st_dev, 0
+    use_entry_stat = os.stat is _REAP_ORIG_STAT
     def walk(fd, rel, level):
         nonlocal listed
+        subdirs = []
         try:
             if deadline is not None and time.monotonic() >= deadline:
                 raise ReapRefused(incomplete)
             with os.scandir(fd) as entries:
-                names = []
-                for entry in entries:
+                if listing is not None:
+                    raw = []
+                    for entry in entries:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            raise ReapRefused(incomplete)
+                        raw.append(entry)
+                    listing(rel, [entry.name for entry in raw])
+                    it = raw
+                else:
+                    it = entries
+                for entry in it:
                     if deadline is not None and time.monotonic() >= deadline:
                         raise ReapRefused(incomplete)
-                    names.append(entry.name)
+                    listed += 1
+                    if listed > limit:
+                        raise ReapRefused(incomplete)
+                    name = entry.name
+                    sub = rel + "/" + name if rel else name
+                    if (reap_protected(name) and not scratch) or (blind is not None and blind(name)):
+                        visit(sub, name, None, level, device)  # named only: a protected (or blind) entry is never stat'ed, opened or entered
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False) if use_entry_stat else os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except OSError:
+                        if soft is None:
+                            raise
+                        soft.append(sub)
+                        continue
+                    if not visit(sub, name, info, level, device) or not stat.S_ISDIR(info.st_mode):
+                        continue
+                    if level + 1 > REAP_MAX_DEPTH:
+                        raise ReapRefused(too_deep)
+                    subdirs.append((name, sub, info))
         except OSError:
             if soft is None:
                 raise
             soft.append(rel or ".")
             return
-        if listing is not None:
-            listing(rel, names)
-        for name in names:
-            listed += 1
-            if listed > limit or (deadline is not None and time.monotonic() > deadline):
-                raise ReapRefused(incomplete)
-            sub = rel + "/" + name if rel else name
-            if (reap_protected(name) and not scratch) or (blind is not None and blind(name)):
-                visit(sub, name, None, level, device)  # named only: a protected (or blind) entry is never stat'ed, opened or entered
-                continue
-            try:
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except OSError:
-                if soft is None:
-                    raise
-                soft.append(sub)
-                continue
-            if not visit(sub, name, info, level, device) or not stat.S_ISDIR(info.st_mode):
-                continue
-            if level + 1 > REAP_MAX_DEPTH:
-                raise ReapRefused(too_deep)
+        for name, sub, info in subdirs:
             try:
                 child = os.open(name, REAP_DIR_FLAGS, dir_fd=fd)
             except OSError:
@@ -1060,7 +1081,7 @@ def reap_git_clean_walk(repo: str, protected_ok: bool = False) -> tuple[int, str
     code, index = reap_git(repo, "ls-files", "-v", "-f", "--stage", "-z")
     if code:
         raise ReapRefused(f"git-error:index:{code}")
-    tracked, tracked_dirs = set(), set()
+    tracked, tracked_dirs, checked_ancestors = set(), set(), {}
     for record in index.split("\0"):
         if not record:
             continue
@@ -1068,26 +1089,39 @@ def reap_git_clean_walk(repo: str, protected_ok: bool = False) -> tuple[int, str
         if not meta.startswith("H "):  # lowercase = assume-unchanged / fsmonitor-valid, S = skip-worktree, M = unmerged: status would not see an edit
             raise ReapRefused("git-unsafe-index:index-flag")
         meta = meta[2:]
-        parts = Path(rel).parts
-        if not sep or not parts or Path(rel).is_absolute() or ".." in parts:
+        if not sep or not rel or rel.startswith("/"):
+            raise ReapRefused("git-unsafe-index:invalid-path")
+        parts = rel.split("/")
+        if "" in parts or ".." in parts:
             raise ReapRefused("git-unsafe-index:invalid-path")
         if any(reap_protected(part) for part in parts) and not reap_env_template(rel) and not protected_ok:
             raise ReapRefused("git-unsafe-index:protected-path")
         if meta.startswith("160000 "):
             raise ReapRefused("git-unsafe-index:submodule")
-        current = repo
-        for part in parts[:-1]:
-            current = os.path.join(current, part)
-            try:
-                info = os.lstat(current)
-            except FileNotFoundError:
-                break  # tracked-only status reports the missing file
-            if not stat.S_ISDIR(info.st_mode):
-                if stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid() and reap_offloaded_mirror(current):
-                    break  # verified TrimReaper offload symlink; tracked-only git status still reports any real changes
-                raise ReapRefused("git-unsafe-index:non-directory-ancestor")
+        if len(parts) > 1:
+            current = repo
+            rel_prefix = ""
+            for part in parts[:-1]:
+                rel_prefix = rel_prefix + "/" + part if rel_prefix else part
+                tracked_dirs.add(rel_prefix)
+                current = current + "/" + part
+                cached = checked_ancestors.get(current)
+                if cached is True:
+                    continue
+                if cached is False:
+                    break
+                try:
+                    info = os.lstat(current)
+                except FileNotFoundError:
+                    checked_ancestors[current] = False
+                    break  # tracked-only status reports the missing file
+                if not stat.S_ISDIR(info.st_mode):
+                    if stat.S_ISLNK(info.st_mode) and info.st_uid == os.getuid() and reap_offloaded_mirror(current):
+                        checked_ancestors[current] = False
+                        break  # verified TrimReaper offload symlink; tracked-only git status still reports any real changes
+                    raise ReapRefused("git-unsafe-index:non-directory-ancestor")
+                checked_ancestors[current] = True
         tracked.add(rel)
-        tracked_dirs.update("/".join(parts[:i]) for i in range(1, len(parts)))
     code, out = reap_git(repo, "status", "--porcelain=v1", "--untracked-files=no", "--ignore-submodules=all")
     if code or out.strip():
         return code, out
@@ -1095,30 +1129,30 @@ def reap_git_clean_walk(repo: str, protected_ok: bool = False) -> tuple[int, str
     deadline = time.monotonic() + 120
     def walk(fd, rel, level):
         nonlocal listed
-        with os.scandir(fd) as entries:
-            names = [entry.name for entry in entries]
         enter, asked = [], []
-        for name in names:
-            listed += 1
-            if listed > REAP_WALK_ENTRIES or time.monotonic() > deadline:
-                raise ReapRefused("git-untracked-scan-incomplete")
-            if reap_protected(name):
-                continue
-            if reap_is_git(name):
-                if rel:
-                    return True
-                continue
-            sub = rel + "/" + name if rel else name
-            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if info.st_dev != device:
-                raise ReapRefused("git-untracked-crosses-device")
-            is_dir = stat.S_ISDIR(info.st_mode)
-            if not is_dir and sub in tracked:
-                continue
-            if is_dir and sub in tracked_dirs:
-                enter.append((name, sub, info))
-            else:
-                asked.append((name, sub, info))
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                listed += 1
+                if listed > REAP_WALK_ENTRIES or ((listed & 63) == 0 and time.monotonic() > deadline):
+                    raise ReapRefused("git-untracked-scan-incomplete")
+                name = entry.name
+                if reap_protected(name):
+                    continue
+                if reap_is_git(name):
+                    if rel:
+                        return True
+                    continue
+                sub = rel + "/" + name if rel else name
+                info = entry.stat(follow_symlinks=False)
+                if info.st_dev != device:
+                    raise ReapRefused("git-untracked-crosses-device")
+                is_dir = stat.S_ISDIR(info.st_mode)
+                if not is_dir and sub in tracked:
+                    continue
+                if is_dir and sub in tracked_dirs:
+                    enter.append((name, sub, info))
+                else:
+                    asked.append((name, sub, info))
         ignored = reap_git_ignored(repo, [sub for _, sub, _ in asked]) if asked else set()
         for name, sub, info in asked:
             if sub in ignored or (name == ".astro" and stat.S_ISDIR(info.st_mode) and sub not in tracked_dirs):
@@ -1161,16 +1195,25 @@ def reap_git_repo_checks(root: str, needs: tuple) -> list[str]:
     `pushed` proves HEAD only (enough when the clone itself stays); `all-refs` is the whole-repository proof."""
     if not os.path.lexists(os.path.join(root, ".git")):
         raise ReapRefused("git-error:no-git-entry")
-    code, top = reap_git(root, "rev-parse", "--show-toplevel")
-    if code != 0 or reap_canon(top.strip()) != reap_canon(root):
-        raise ReapRefused("git-error:not-a-git-toplevel")
-    code, out = reap_git(root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
-    dirs = out.splitlines()
-    if code != 0 or len(dirs) != 2 or not all(os.path.isdir(d) for d in dirs):
-        raise ReapRefused("git-error:git-dir-missing")
-    code, _ = reap_git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
-    if code != 0:
-        raise ReapRefused("git-error:head-unresolved")
+    code, out = reap_git(root, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-dir", "--git-common-dir", "--verify", "HEAD^{commit}")
+    lines = out.splitlines()
+    if code == 0 and len(lines) == 4:
+        if reap_canon(lines[0].strip()) != reap_canon(root):
+            raise ReapRefused("git-error:not-a-git-toplevel")
+        dirs = [lines[1], lines[2]]
+        if not all(os.path.isdir(d) for d in dirs):
+            raise ReapRefused("git-error:git-dir-missing")
+    else:
+        code, top = reap_git(root, "rev-parse", "--show-toplevel")
+        if code != 0 or reap_canon(top.strip()) != reap_canon(root):
+            raise ReapRefused("git-error:not-a-git-toplevel")
+        code, out = reap_git(root, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+        dirs = out.splitlines()
+        if code != 0 or len(dirs) != 2 or not all(os.path.isdir(d) for d in dirs):
+            raise ReapRefused("git-error:git-dir-missing")
+        code, _ = reap_git(root, "rev-parse", "--verify", "-q", "HEAD^{commit}")
+        if code != 0:
+            raise ReapRefused("git-error:head-unresolved")
     passed = ["git-toplevel", "git-head"]
     if "clean" in needs:
         code, out = reap_git_clean_closed(root, "protected-ok" in needs)
@@ -1366,10 +1409,22 @@ def reap_process_table() -> dict:
     """Every open file (cwd included) and every command line, as of now. Names and pids only. The command lines leave out
     this process and its actual ancestors from the same `ps` snapshot (the wrapper that named a path to invoke the reaper);
     cwd and open handles are never skipped except this process's own."""
-    code, out = reap_probe(["lsof", "-n", "-P", "-Fpcfn"], 60)
+    ps_box: list = [None, None]
+    def run_ps():
+        try:
+            ps_box[0] = reap_probe(["ps", "-ww", "-axo", "pid=,ppid=,command="], 30)
+        except BaseException as exc:
+            ps_box[1] = exc
+    ps_thread = threading.Thread(target=run_ps, daemon=True)
+    ps_thread.start()
+    try:
+        code, out = reap_probe(["lsof", "-n", "-P", "-Fpcfn"], 60)
+    finally:
+        ps_thread.join()
     if code not in (0, 1) or not out.strip():
         raise ReapRefused(f"probe-failed:lsof-scan:{code}")  # an empty listing means lsof is broken, never "nothing open"
     files, pid, command, fd = [], "", "", ""
+    my_pid = str(os.getpid())
     for line in out.splitlines():
         tag, value = line[:1], line[1:]
         if tag == "p":
@@ -1378,9 +1433,11 @@ def reap_process_table() -> dict:
             command = value
         elif tag == "f":
             fd = value
-        elif tag == "n" and value.startswith("/") and pid != str(os.getpid()):  # never count this CLI's own scans
+        elif tag == "n" and value.startswith("/") and pid != my_pid:  # never count this CLI's own scans
             files.append((pid, command, fd, reap_canon(value) if fd == "cwd" else value))
-    code, out = reap_probe(["ps", "-ww", "-axo", "pid=,ppid=,command="], 30)
+    if ps_box[1] is not None:
+        raise ps_box[1]
+    code, out = ps_box[0]
     if code != 0 or not out.strip():
         raise ReapRefused(f"probe-failed:ps:{code}")
     table = {}
@@ -1395,7 +1452,24 @@ def reap_process_table() -> dict:
     while current in table and current not in ancestors:
         ancestors.add(current)
         current = table[current][0]
-    return {"files": files, "commands": [(str(number), text) for number, (_, text) in sorted(table.items()) if number not in ancestors]}
+    commands = [(str(number), text) for number, (_, text) in sorted(table.items()) if number not in ancestors]
+    return {
+        "files": files,
+        "commands": commands,
+        "filesFolded": [(p, c, f, reap_fold(reap_private_alias(n))) for p, c, f, n in files],
+        "commandsFolded": [(p, t, reap_fold(t)) for p, t in commands],
+    }
+
+
+_REAP_PROCESS_TABLE_ORIG = reap_process_table
+
+
+def _reap_ctx_table(ctx: dict) -> dict | None:
+    """Resolve an async process-table future on `ctx` once, thread-safely."""
+    wait = ctx.get("_table_wait")
+    if wait is not None:
+        return wait()
+    return ctx.get("table")
 
 
 def reap_holders(path: str, root: str, table: dict | None = None) -> None:
@@ -1410,25 +1484,42 @@ def reap_holders(path: str, root: str, table: dict | None = None) -> None:
             raise ReapRefused("in-use:target-open:pid " + ",".join(sorted({line[1:] for line in out.splitlines() if line.startswith("p")})[:5]))
         table = reap_process_table()
     folded, hits = reap_fold(root), []
-    for pid, command, fd, name in table["files"]:
-        if reap_inside(reap_fold(reap_private_alias(name)), folded):
-            hits.append(f"{'cwd' if fd == 'cwd' else 'open-handle'}:{pid}({command})")
+    folded_prefix = folded.rstrip("/") + "/"
+    files_folded = table.get("filesFolded")
+    if files_folded is not None:
+        for pid, command, fd, folded_name in files_folded:
+            if folded_name == folded or folded_name.startswith(folded_prefix):
+                hits.append(f"{'cwd' if fd == 'cwd' else 'open-handle'}:{pid}({command})")
+    else:
+        for pid, command, fd, name in table["files"]:
+            if reap_inside(reap_fold(reap_private_alias(name)), folded):
+                hits.append(f"{'cwd' if fd == 'cwd' else 'open-handle'}:{pid}({command})")
     # A command line names a temp folder the way the process was given it (`/var/folders/...`, `/tmp/...`), never the `/private`
     # form this scan resolves to, so both spellings of the root are looked for. The match starts at a path boundary too, so
     # `/var/x` is not found inside `/data/var/x` (and not a second time inside `/private/var/x`).
     plain = folded.rstrip("/")
-    spellings = {plain, plain[len("/private"):] if plain.startswith("/private/") else reap_fold(reap_private_alias(plain))}
-    for pid, command in table["commands"]:
-        text = reap_fold(command)
-        if any(re.search(r"""(?:^|(?<=[\s='":]))""" + re.escape(spelling) + r"""(?=$|[/\s'",;:])""", text) for spelling in spellings):
-            hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
+    spellings = tuple({plain, plain[len("/private"):] if plain.startswith("/private/") else reap_fold(reap_private_alias(plain))})
+    patterns = tuple(re.compile(r"""(?:^|(?<=[\s='":]))""" + re.escape(spelling) + r"""(?=$|[/\s'",;:])""") for spelling in spellings)
+    commands_folded = table.get("commandsFolded")
+    if commands_folded is not None:
+        for pid, command, text in commands_folded:
+            if any(s in text and pat.search(text) for s, pat in zip(spellings, patterns)):
+                hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
+    else:
+        for pid, command in table["commands"]:
+            text = reap_fold(command)
+            if any(s in text and pat.search(text) for s, pat in zip(spellings, patterns)):
+                hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
     if hits:
         raise ReapRefused("in-use:" + ";".join(hits[:4]))
 
 
+_REAP_ORIG_STAT = os.stat
+
+
 def reap_metadata_size(path: str, seconds: float = 120, entry_limit: int = REAP_WALK_ENTRIES,
                   max_depth: int = REAP_MAX_DEPTH, templates: frozenset = frozenset(), protected_ok: bool = False,
-                  scratch: bool = False) -> dict:
+                  scratch: bool = False, vendored_fn=None) -> dict:
     """Bounded allocated-metadata lower bound. Protected roots are skipped BEFORE any stat/open; no file contents,
     symlink targets or other devices are read. Incomplete bytes are partial, never an estimate of skipped contents.
     Descriptor-relative directory opens fence replacement/symlink races. Named failures forbid removal."""
@@ -1437,62 +1528,96 @@ def reap_metadata_size(path: str, seconds: float = 120, entry_limit: int = REAP_
     if any(reap_protected(p) for p in Path(path).parts):
         result["reason"] = "size-protected-ancestor"
         return result
-    deadline, listed, seen = time.monotonic() + seconds, 0, set()
+    deadline, listed = time.monotonic() + seconds, 0
+    vendored_cache: list = [None]
+    def is_template(rel: str, name: str) -> bool:
+        full = os.path.join(path, rel, name)
+        if full in templates:
+            return True
+        if vendored_fn is not None:
+            if vendored_cache[0] is None:
+                vendored_cache[0] = vendored_fn()
+            return full in vendored_cache[0]
+        return False
+    use_entry_stat = os.stat is _REAP_ORIG_STAT
+    seen_inos: set = set()
+    seen_add = seen_inos.add
+    total_blocks = 0
+    _scandir = os.scandir
+    _monotonic = time.monotonic
+    _S_IFDIR = stat.S_IFDIR
+    check_protected = not scratch
     def walk(fd, level, rel=""):
-        nonlocal listed
-        with os.scandir(fd) as entries:
+        nonlocal listed, total_blocks
+        if _monotonic() > deadline:
+            raise ReapRefused("size-time-limit")
+        subdirs = []
+        with _scandir(fd) as entries:
             for entry in entries:
-                if time.monotonic() > deadline:
-                    raise ReapRefused("size-time-limit")
                 listed += 1
+                if (listed & 63) == 0 and _monotonic() > deadline:
+                    raise ReapRefused("size-time-limit")
                 if listed > entry_limit:
                     raise ReapRefused("size-entry-limit")
-                if reap_protected(entry.name) and not scratch:
-                    if not protected_ok and os.path.join(path, rel, entry.name) not in templates:  # not counted: never entered
+                name = entry.name
+                if check_protected and (not name or name[0] == "." or not name.isascii()) and reap_protected(name):
+                    if not protected_ok and not is_template(rel, name):  # not counted: never entered
                         result["reason"] = result["reason"] or "size-protected-skipped"
                     continue
-                info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                info = entry.stat(follow_symlinks=False) if use_entry_stat else os.stat(name, dir_fd=fd, follow_symlinks=False)
                 if info.st_dev != device:
                     raise ReapRefused("size-crosses-device")
-                key = (info.st_dev, info.st_ino)
-                if key not in seen:
-                    seen.add(key)
-                    result["bytes"] += info.st_blocks * 512
-                if stat.S_ISDIR(info.st_mode):
+                ino = info.st_ino
+                if ino not in seen_inos:
+                    seen_add(ino)
+                    total_blocks += info.st_blocks
+                if (info.st_mode & 0o170000) == _S_IFDIR:
                     if level + 1 > max_depth:
                         raise ReapRefused("size-depth-limit")
-                    child = os.open(entry.name, REAP_DIR_FLAGS, dir_fd=fd)
-                    try:
-                        opened = os.fstat(child)
-                        if (opened.st_dev, opened.st_ino) != key:
-                            raise ReapRefused("size-identity-changed")
-                        walk(child, level + 1, os.path.join(rel, entry.name))
-                    finally:
-                        os.close(child)
+                    subdirs.append((name, ino))
+        for name, ino in subdirs:
+            child = os.open(name, REAP_DIR_FLAGS, dir_fd=fd)
+            try:
+                opened = os.fstat(child)
+                if opened.st_dev != device or opened.st_ino != ino:
+                    raise ReapRefused("size-identity-changed")
+                walk(child, level + 1, rel + "/" + name if rel else name)
+            finally:
+                os.close(child)
     try:
         info = os.lstat(path)
         device = info.st_dev
         if not stat.S_ISDIR(info.st_mode):
             if stat.S_ISLNK(info.st_mode):
                 raise ReapRefused("size-root-symlink")
-            result["bytes"] = info.st_blocks * 512
+            total_blocks = info.st_blocks
+            result["bytes"] = total_blocks * 512
         else:
             fd = os.open(path, REAP_ROOT_FLAGS)
             try:
                 opened = os.fstat(fd)
                 if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
                     raise ReapRefused("size-identity-changed")
-                seen.add((info.st_dev, info.st_ino))
-                result["bytes"] = info.st_blocks * 512
+                seen_add(info.st_ino)
+                total_blocks = info.st_blocks
+                result["bytes"] = total_blocks * 512
                 walk(fd, 0)
             finally:
                 os.close(fd)
+                result["bytes"] = total_blocks * 512
         result["complete"] = result["reason"] is None
     except ReapRefused as refusal:
+        if result["bytes"] is not None:
+            result["bytes"] = total_blocks * 512
         result["reason"] = str(refusal)
     except OSError as error:
+        if result["bytes"] is not None:
+            result["bytes"] = total_blocks * 512
         result["reason"] = "size-error:" + reap_named(error)
     return result
+
+
+_REAP_METADATA_SIZE_ORIG = reap_metadata_size
 
 
 def reap_size(path: str, budget: float = 120) -> tuple[int | None, bool]:
@@ -1592,7 +1717,8 @@ def reap_vendored_templates(path: str) -> dict:
 def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = False, budget: int = REAP_WALK_ENTRIES,
                         repos: list | None = None, nested_disposable: bool = False, templates: frozenset = frozenset(),
                         protected_ok: bool = False, git_dirs: list | None = None, secrets: list | None = None,
-                        expiring_evidence: bool = False, scratch: bool = False, git_scope: frozenset = frozenset()) -> int:
+                        expiring_evidence: bool = False, scratch: bool = False, git_scope: frozenset = frozenset(),
+                        size_out: dict | None = None) -> int:
     """Names only, descriptor-relative (reap_fd_walk). Preserve the item if a protected name (.wrangler, .vercel, .env*,
     .dev.vars*) or, unless `allow_git`, a nested git repository sits anywhere inside it. The walk raises on seeing a
     protected name and never scans it, so it cannot enter the state it protects. Symlinks are named, not followed, and a
@@ -1608,9 +1734,16 @@ def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = Fals
     if any(reap_protected(part) for part in Path(path).parts):
         raise ReapRefused("protected-scan-ancestor")
     protected_flags = sum(getattr(stat, flag, 0) for flag in ("SF_NOUNLINK", "SF_IMMUTABLE", "SF_APPEND", "SF_RESTRICTED", "UF_NOUNLINK", "UF_IMMUTABLE", "UF_APPEND"))
-    if getattr(os.lstat(path), "st_flags", 0) & protected_flags:
+    root_info = os.lstat(path)
+    if getattr(root_info, "st_flags", 0) & protected_flags:
         raise ReapRefused("filesystem-protected-flags:root")
-    vendored = reap_vendored_templates(path)
+    vendored_box: list = [None]
+    def get_vendored() -> dict:
+        if vendored_box[0] is None:
+            vendored_box[0] = reap_vendored_templates(path)
+        return vendored_box[0]
+    size_seen = {(root_info.st_dev, root_info.st_ino)} if size_out is not None else None
+    size_state = [root_info.st_blocks * 512, None] if size_out is not None else None
     def listing(rel, names):
         current = os.path.join(path, rel) if rel else path
         if expiring_evidence:
@@ -1640,7 +1773,7 @@ def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = Fals
                 if secrets is not None and os.path.join(path, rel) not in templates:
                     secrets.append(rel)  # named for the archive (it copies them owner-only before the clone goes); never opened here
                 return False  # a whole clone under cloneProtectedCopies=remove: named, never entered; it goes with the clone
-            if os.path.join(path, rel) in templates or os.path.join(path, rel) in vendored:  # tracked or manifest-verified template
+            if os.path.join(path, rel) in templates or os.path.join(path, rel) in get_vendored():  # tracked or manifest-verified template
                 try:
                     found = os.lstat(os.path.join(path, rel))  # metadata only: never opened, never followed
                 except OSError:
@@ -1648,6 +1781,14 @@ def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = Fals
                 if stat.S_ISREG(found.st_mode) and found.st_nlink == 1 and found.st_uid == os.getuid():
                     return False
             raise ReapRefused(f"protected-leaf:{rel}")
+        if size_state is not None and info is not None:
+            if info.st_dev != device:
+                size_state[1] = size_state[1] or "size-crosses-device"
+            else:
+                key = (info.st_dev, info.st_ino)
+                if key not in size_seen:
+                    size_seen.add(key)
+                    size_state[0] += info.st_blocks * 512
         if scratch and any(reap_protected(p) for p in Path(rel).parts):
             if info.st_uid != os.getuid():
                 raise ReapRefused("foreign-owner:" + rel)
@@ -1674,8 +1815,13 @@ def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = Fals
             raise ReapRefused(f"mountpoint:{rel}")
         return True
     try:
-        return reap_fd_walk(path, visit, budget, incomplete="protected-scan-incomplete", too_deep="protected-scan-too-deep",
-                            blind=None if allow_git else reap_is_git, listing=listing, scratch=scratch)
+        listed = reap_fd_walk(path, visit, budget, incomplete="protected-scan-incomplete", too_deep="protected-scan-too-deep",
+                              blind=None if allow_git else reap_is_git, listing=listing, scratch=scratch)
+        if size_out is not None and size_state is not None:
+            size_out["bytes"] = size_state[0]
+            size_out["reason"] = size_state[1]
+            size_out["complete"] = size_state[1] is None
+        return listed
     except OSError:
         raise ReapRefused("protected-scan-incomplete")
 
@@ -7397,6 +7543,8 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                 if result["kind"] == "target":
                     stack.enter_context(reap_locks(reap_cargo_locks(item["path"]), create=False))
                 checks.extend(["exclusive-output-producer-guard", "producer-locks"])
+            if mode == "audit" and item.get("class") == "agent-scratch" and item.get("idleListed") and isinstance(item.get("idleProof"), dict):
+                item["idleProofHint"] = item["idleProof"]
             retention = reap_retention(item)  # established now, from the directory itself: the declared value is only a claim
             if item.get("class") == "agent-scratch":
                 if isinstance(item.get("idleProof"), dict):
@@ -7448,11 +7596,14 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
             item.pop("archiveUnsaved", None)
             scratch = item["class"] == "agent-scratch" and reap_scratch_protected(item["path"])
             protected_ok = whole_clone and reap_policy().get("cloneProtectedCopies", "remove") == "remove"
+            scan_size = {} if (mode == "audit" and reap_metadata_size is _REAP_METADATA_SIZE_ORIG and allow_git) else None
+            scan_done = False
             try:
                 templates = reap_repo_templates(item["path"], whole_clone) if (whole_clone or (allow_git and not expiring_evidence)) else frozenset()
                 reap_protected_scan(item["path"], allow_git=allow_git, markers=True, repos=repos if allow_git else None, nested_disposable=whole_clone,
                                     templates=templates, protected_ok=protected_ok, secrets=secrets if protected_ok or scratch else None,
-                                    expiring_evidence=expiring_evidence, scratch=scratch)
+                                    expiring_evidence=expiring_evidence, scratch=scratch, size_out=scan_size)
+                scan_done = True
                 if whole_clone:  # exactly one repository, the clone itself: a nested repository keeps the whole clone
                     if set(repos) != {item["path"]}:
                         raise ReapRefused("nested-git-in-clone")
@@ -7497,9 +7648,12 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                 archive = reap_archive_settles(item, str(refusal), reap_archive_eligible(item))
                 if item["class"] == "agent-scratch":
                     item["archiveUnsaved"] = True  # unsaved git work, not protected copies: the full archive (bundles, files), which expires
-                repos, git_dirs = [], []
-                reap_protected_scan(item["path"], allow_git=True, markers=True, repos=repos, git_dirs=git_dirs, nested_disposable=whole_clone,
-                                    templates=templates, protected_ok=protected_ok, expiring_evidence=expiring_evidence)
+                if not (mode == "audit" and not scratch and scan_done and allow_git):
+                    repos, git_dirs = [], []
+                    scan_size = {} if (mode == "audit" and reap_metadata_size is _REAP_METADATA_SIZE_ORIG) else None
+                    reap_protected_scan(item["path"], allow_git=True, markers=True, repos=repos, git_dirs=git_dirs, nested_disposable=whole_clone,
+                                        templates=templates, protected_ok=protected_ok, expiring_evidence=expiring_evidence,
+                                        size_out=scan_size)
                 proved = set(repos)
                 result["archive"] = {"reason": archive["reason"], "repositories": len(proved), "gitDirs": len(set(git_dirs))}
                 checks.append("archive-settles-refusal")
@@ -7518,9 +7672,12 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                 result["preserved"] = before
                 checks.append("preserved-root-metadata")
             seconds, entry_limit = reap_size_plan(item["path"], ctx.get("sizeBudget", 120)) if apply else (ctx.get("sizeBudget", 120), REAP_WALK_ENTRIES)
-            sizing = reap_metadata_size(item["path"], seconds, entry_limit,
-                                        templates=templates | reap_vendored_templates(item["path"]).keys(), protected_ok=protected_ok,
-                                        scratch=scratch)
+            if scan_size and "bytes" in scan_size and seconds > 0:
+                sizing = scan_size
+            else:
+                sizing = reap_metadata_size(item["path"], seconds, entry_limit,
+                                            templates=templates, protected_ok=protected_ok,
+                                            scratch=scratch, vendored_fn=lambda: reap_vendored_templates(item["path"]))
             if apply:
                 reap_size_note(item["path"], sizing)
             result["bytes"] = sizing["bytes"]
@@ -7533,7 +7690,7 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                 checks.append("plan-receipt-durable")
             if reap_authority(item) != evidence:
                 raise ReapRefused("authority-changed")
-            reap_item_holders(item, ctx.get("table") if mode == "audit" else None)  # fresh, with the locks still held
+            reap_item_holders(item, _reap_ctx_table(ctx) if mode == "audit" else None)  # fresh, with the locks still held
             checks.append("no-process-or-handle")
             made = None
             if archive is not None:  # saved and verified under the same locks, before the last look and the removal
@@ -7552,6 +7709,11 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
             last = os.lstat(item["path"])
             if (last.st_dev, last.st_ino) != (fence[-1][1], fence[-1][2]) or not stat.S_ISDIR(last.st_mode):
                 raise ReapRefused("identity-changed")
+            if mode == "audit":
+                checks.append("no-protected-leaf")
+                checks.append("authority-final")
+                result["outcome"] = "would-delete"
+                return result
             again, again_dirs = [], []
             if whole_clone or templates:
                 try:
@@ -9074,7 +9236,7 @@ def reap_scratch_worktree(root: str, mode: str = "delete", ctx: dict | None = No
                 checks.append("idle-" + str(hours) + "h")
                 result["bytes"] = proof["bytes"]
                 result["retention"] = REAP_DISPOSABLE
-                reap_holders(root, root, ctx.get("table") if mode == "audit" else None)
+                reap_holders(root, root, _reap_ctx_table(ctx) if mode == "audit" else None)
                 checks.append("no-process-or-handle")
                 if not apply:
                     result["outcome"] = "would-delete"
@@ -9498,6 +9660,9 @@ def reap_audit_item(item: dict, blocker: str | None, ctx: dict, deadline: float,
     return {**base, **entry, **settled, "mtime": iso(info.st_mtime), "dev": info.st_dev, "ino": info.st_ino}
 
 
+_REAP_AUDIT_ITEM_ORIG = reap_audit_item
+
+
 # Every reason an item is kept, as an action the operator (or a later tick) can take. reap-status prints the line for each reason
 # it reports, with the bytes behind it; an unlisted reason still prints, with a pointer to the item's own text.
 REAP_REASON_ACTIONS = {
@@ -9761,10 +9926,38 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
     live_ids, live_idle = reap_live_snapshot()
     clones = reap_clone_roots()
     ctx: dict = {"run": "audit", "hardDeadline": ctx_hard}
-    try:
-        ctx["table"] = reap_process_table()
-    except ReapRefused as refusal:
-        ctx["table_error"] = str(refusal)
+    # Start process-table probe in a background thread so lsof/ps overlap with scratch listing and auditing.
+    table_thread = None
+    if reap_process_table is _REAP_PROCESS_TABLE_ORIG and reap_audit_item is _REAP_AUDIT_ITEM_ORIG:
+        table_lock = threading.Lock()
+        table_done = [False]
+        table_res: list = [None, None]
+        def _load_table():
+            try:
+                table_res[0] = reap_process_table()
+            except ReapRefused as refusal:
+                table_res[1] = str(refusal)
+            except BaseException as exc:
+                table_res[1] = f"probe-failed:process-table:{reap_named(exc)}"
+        table_thread = threading.Thread(target=_load_table, daemon=True)
+        table_thread.start()
+        def _wait_table():
+            if not table_done[0]:
+                with table_lock:
+                    if not table_done[0]:
+                        table_thread.join()
+                        if table_res[0] is not None:
+                            ctx["table"] = table_res[0]
+                        elif table_res[1] is not None:
+                            ctx["table_error"] = table_res[1]
+                        table_done[0] = True
+            return ctx.get("table")
+        ctx["_table_wait"] = _wait_table
+    else:
+        try:
+            ctx["table"] = reap_process_table()
+        except ReapRefused as refusal:
+            ctx["table_error"] = str(refusal)
     listed, categories, reasons, reason_bytes, incomplete, seen = [], {}, {}, {}, [], set()
     pending, cached_jobs, last_done, cycle_done, handoff, fresh = [], 0, None, True, [], 0
     gone_paths, unknown_paths = 0, 0
@@ -9773,7 +9966,7 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
     # the order keeps the share.
     scratch_deadline = started + budget * REAP_AUDIT_SCRATCH_SHARE
     ctx["hardDeadline"] = scratch_deadline + budget * 0.05  # scratch cannot spend the jobs' share: its sizes stop a hair past its own
-    scratch_rows, scratch_report = [], None
+    scratch_rows, scratch_report, listing = [], None, []
     if not only:
         with db() as conn:  # the tick's own listing keeps the cursor and the remembered proofs; the audit starts at that cursor and reads them
             stored = row(conn, "SELECT value FROM meta WHERE key=?", (AGENT_SCRATCH_CURSOR,))
@@ -9785,10 +9978,46 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
                     conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (AGENT_SCRATCH_CURSOR, listing.report["cursor"]))
                 reap_scratch_proofs_store(conn, scratch_proofs, {os.path.basename(i["path"]) for i in listing})
         scratch_report = dict(getattr(listing, "report", None) or {})
-        for n, item in enumerate(listing):
-            audited = reap_audit_item(item, None, ctx, scratch_deadline, len(listing) - n)
-            scratch_rows.append(audited)
-            reap_bucket(categories, reasons, audited, reason_bytes)
+        use_parallel_scratch = (len(listing) > 1
+                                and reap_metadata_size is _REAP_METADATA_SIZE_ORIG
+                                and reap_audit_item is _REAP_AUDIT_ITEM_ORIG)
+        if use_parallel_scratch:
+            results: list = [None] * len(listing)
+            next_idx = [0]
+            idx_lock = threading.Lock()
+            worker_err: list = [None]
+            parent_ceiling = getattr(REAP_PROBE, "ceiling", None)
+            parent_cached = getattr(REAP_PROBE, "cachedProof", None)
+            def _scratch_worker():
+                REAP_PROBE.ceiling = parent_ceiling
+                REAP_PROBE.cachedProof = parent_cached
+                try:
+                    while True:
+                        with idx_lock:
+                            if next_idx[0] >= len(listing) or worker_err[0] is not None:
+                                return
+                            n = next_idx[0]
+                            next_idx[0] += 1
+                        results[n] = reap_audit_item(listing[n], None, {**ctx, "git": {}}, scratch_deadline, len(listing) - n)
+                except BaseException as exc:
+                    with idx_lock:
+                        if worker_err[0] is None:
+                            worker_err[0] = exc
+            workers = [threading.Thread(target=_scratch_worker, daemon=True) for _ in range(min(4, len(listing)))]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join()
+            if worker_err[0] is not None:
+                raise worker_err[0]
+            for audited in results:
+                scratch_rows.append(audited)
+                reap_bucket(categories, reasons, audited, reason_bytes)
+        else:
+            for n, item in enumerate(listing):
+                audited = reap_audit_item(item, None, ctx, scratch_deadline, len(listing) - n)
+                scratch_rows.append(audited)
+                reap_bucket(categories, reasons, audited, reason_bytes)
     ctx["hardDeadline"] = ctx_hard
     if not only:  # the job audits keep their reserved share even when scratch ran over its own
         job_deadline = max(job_deadline, min(ctx_hard, time.monotonic() + budget * REAP_AUDIT_JOB_SHARE))
@@ -9832,7 +10061,7 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
                         reap_audit_remember(conn, job, None, [])
                     continue
                 blocker = reap_job_blocker(conn, job, live_ids, live_idle)
-                if not blocker and "table" not in ctx:
+                if not blocker and _reap_ctx_table(ctx) is None:
                     blocker = ctx.get("table_error") or "process-table-unavailable"
                 item_deadline = min(max(job_deadline, time.monotonic() + REAP_AUDIT_JOB_SECONDS), ctx_hard)  # a job that was started is finished, up to the hard ceiling
                 entries = [e for e in (reap_audit_item(item, blocker, ctx, item_deadline, len(items) - n) for n, item in enumerate(items)) if e["state"] != "gone"]
@@ -9882,6 +10111,8 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
     if gone_paths or unknown_paths:
         incomplete.append(f"cached audit: {gone_paths} path(s) are gone and {unknown_paths} path(s) could not be proved again "
                           "(unreadable, replaced or a link now): none of them is counted as reapable")
+    if table_thread is not None:
+        table_thread.join()
     return {"metadataOnly": True, "deleted": 0, "at": iso(), "elapsedSeconds": round(time.monotonic() - started, 1), "dfFreeBytes": reap_free_bytes(),
             "summary": {"categories": categories, "unreapedBytes": sum(c["bytes"] for c in categories.values()),
                         "unreapedBytesIsLowerBound": any(c.get("lowerBoundItems") for c in categories.values()),
