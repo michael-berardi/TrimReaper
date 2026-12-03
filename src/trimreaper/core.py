@@ -1549,8 +1549,6 @@ def reap_metadata_size(path: str, seconds: float = 120, entry_limit: int = REAP_
     check_protected = not scratch
     def walk(fd, level, rel=""):
         nonlocal listed, total_blocks
-        if _monotonic() > deadline:
-            raise ReapRefused("size-time-limit")
         subdirs = []
         with _scandir(fd) as entries:
             for entry in entries:

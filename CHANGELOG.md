@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.2 (2026-12-02)
+
+- **Size-limit refusals keep the bytes already counted.** 0.28 also checked the deadline when entering each folder, before any entry was counted, so a scan that hit its time limit could report 0 observed bytes. That extra check is gone; the per-entry deadline from 0.28.1 stays, as in 0.27.
+
 ## 0.28.1 (2026-12-02)
 
 - **Size scans stop exactly at their time limit again.** 0.28.0 checked the sizing deadline only every 64 entries, so a pass could run past its limit and report a size as complete. The deadline is checked before every entry again, as in 0.27.
