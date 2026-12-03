@@ -768,13 +768,34 @@ def reap_config_keys(path: str) -> list[str]:
     return [key for key in out.split("\0") if key]
 
 
+# Git's key list for a config file depends only on the file's bytes (`--no-includes`, global and system config neutralised, run
+# from `/`). One clean pass asked Git ~1,900 times about the same few hundred configs (sibling worktrees share one config, and
+# every rung re-proves every repository): ~140 s of a 10-minute pass on 2026-12-02. Remember the answer per exact text, in this
+# process only and bounded; any change to the file is different text and asks Git again. A refusal is never remembered.
+_REAP_CONFIG_KEYS: dict[str, list[str]] = {}
+_REAP_CONFIG_KEYS_MAX = 4096
+
+
+def reap_config_keys_for(path: str, text: str) -> list[str]:
+    """`reap_config_keys(path)`, remembered by the config's exact text (the text the gate checked, read through the same
+    no-follow, size-bounded path). Git is asked again whenever the text differs."""
+    digest = hashlib.blake2b(text.encode("utf-8"), digest_size=32).hexdigest()
+    keys = _REAP_CONFIG_KEYS.get(digest)
+    if keys is None:
+        keys = reap_config_keys(path)
+        if len(_REAP_CONFIG_KEYS) >= _REAP_CONFIG_KEYS_MAX:
+            _REAP_CONFIG_KEYS.clear()
+        _REAP_CONFIG_KEYS[digest] = keys
+    return keys
+
+
 def reap_config_gate(path: str, text: str) -> None:
     """Refuse a config that can read another file or run a program: any include, includeIf or filter key (case-insensitive,
     at any position, as Git parses them), any fsmonitor key, any fsck skipList key (Git opens the file it names at config
     load), a line continuation, several headers on one line."""
     if "\\" in text or "\0" in text:
         raise ReapRefused("git-error:unsafe-metadata:include-or-filter")
-    for key in reap_config_keys(path):
+    for key in reap_config_keys_for(path, text):
         folded = key.casefold()
         if folded.partition(".")[0] in REAP_UNSAFE_CONFIG_SECTIONS or "fsmonitor" in folded:
             raise ReapRefused("git-error:unsafe-metadata:include-or-filter")
@@ -6528,7 +6549,10 @@ def reap_authority(item: dict) -> dict:
         # A continued job is finished work for its own windows, but every proof the job blocker makes (settle window, live
         # worker terminal, cleanup record, live sibling, awaited-by) still has to hold, freshly, on this very pass.
         live_ids = reap_live_ids() if continued else None
-        continued_blocked = {j["id"]: reap_job_blocker(conn, j, live_ids) for j in jobs.values() if j["id"] in continued}
+        # One snapshot index for this item's own fresh connection: every blocker check below reads the same records it would
+        # have re-scanned per job (an O(jobs^2) pass took ~66 s on 2026-12-02). Nothing is carried to another item.
+        with reap_blocker_scope(conn):
+            continued_blocked = {j["id"]: reap_job_blocker(conn, j, live_ids) for j in jobs.values() if j["id"] in continued}
         successors = {}
         for record in rows(conn, "SELECT value FROM meta WHERE key LIKE 'cleanup:successor:%'"):
             try:
@@ -7965,11 +7989,12 @@ _REAP_BLOCKER_SCOPE = threading.local()
 
 
 @contextmanager
-def reap_blocker_scope(conn):
+def reap_blocker_scope(conn, index: dict | None = None):
     """Attach a precomputed blocker index to the current thread for `conn` so callers (and custom host overrides of
-    `reap_job_blocker` with the original 4-argument signature) get O(1) lookups without breaking call signatures."""
+    `reap_job_blocker` with the original 4-argument signature) get O(1) lookups without breaking call signatures.
+    `index` reuses one already built for this pass (a sweep that opens a fresh connection per job)."""
     prev = getattr(_REAP_BLOCKER_SCOPE, "current", None)
-    _REAP_BLOCKER_SCOPE.current = (id(conn), reap_blocker_index(conn))
+    _REAP_BLOCKER_SCOPE.current = (id(conn), reap_blocker_index(conn) if index is None else index)
     try:
         yield _REAP_BLOCKER_SCOPE.current[1]
     finally:

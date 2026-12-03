@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.28.3 (2026-12-03)
+
+- **`clean` stops repeating work whose answer cannot have changed** (same decisions; every deletion check still runs fresh before removal). Measured on the operator machine: a dry `clean` went from 242 s to 90 s on the same database snapshot, with the same candidates and keep reasons, and the job sweep now finishes its rungs instead of hitting its 40 s limit before looking at one job.
+  - The key list Git parses from a repository config is remembered per exact file text for the life of the process, so sibling worktrees and later rungs no longer start one `git config` each (about 1,900 calls in one pass). Changed text asks Git again, and a refusal is never remembered.
+  - `clean_job_sweep` builds the blocker index once per rung (under the rung's own pin window) instead of re-scanning every unfinished job for each job's check; `reap_authority` uses the same one-snapshot index on its own fresh connection. A claim made after the snapshot is still refused by `reap_authority` before removal.
+  - Overflow-volume candidates ask the coordinator job list once during planning, like coordinator outputs, instead of one status command per job; the pre-removal check still asks per job.
+  - Every routine package-cache cleaner (pnpm, yarn, bun, uv, pip, go, homebrew) now has npm's 256 MB threshold: a smaller cache is kept (`below-threshold`), so a pass no longer runs five or six cleaners that free nothing (about 50 runs each per day on the operator machine).
+
 ## 0.28.2 (2026-12-02)
 
 - **Size-limit refusals keep the bytes already counted.** 0.28 also checked the deadline when entering each folder, before any entry was counted, so a scan that hit its time limit could report 0 observed bytes. That extra check is gone; the per-entry deadline from 0.28.1 stays, as in 0.27.

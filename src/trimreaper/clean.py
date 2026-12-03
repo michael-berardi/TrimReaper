@@ -149,18 +149,22 @@ def clean_cargo_roots() -> list[str]:
             os.path.join(base, "git", "checkouts")]
 
 
-# A tool cache is cleaned by its own tool. `busy`: process names that keep it as it is. `deep` runs only when asked for.
+# A tool cache is cleaned by its own tool. `busy`: process names that keep it as it is. `deep` runs only when asked for. `minBytes`: a
+# cache this small is left alone (each pass ran brew/go/yarn/pnpm/pip cleaners ~50 times a day for ~0 bytes; 2026-12-02).
 CLEAN_TOOLS = (
     {"name": "npm", "argv": ["npm", "cache", "clean", "--force"], "busy": ("npm", "npx"), "where": clean_env_dir("npm_config_cache", ".npm", "_cacache"),
      "minBytes": 256 << 20},
-    {"name": "pnpm", "argv": ["pnpm", "store", "prune"], "busy": ("pnpm",), "where": clean_asked("pnpm", "store", "path")},
-    {"name": "yarn", "argv": ["yarn", "cache", "clean"], "busy": ("yarn",), "where": clean_asked("yarn", "cache", "dir"), "ready": clean_yarn_classic},
-    {"name": "bun", "argv": ["bun", "pm", "cache", "rm"], "busy": ("bun",), "where": clean_env_dir("BUN_INSTALL_CACHE_DIR", ".bun/install/cache")},
+    {"name": "pnpm", "argv": ["pnpm", "store", "prune"], "busy": ("pnpm",), "where": clean_asked("pnpm", "store", "path"), "minBytes": 256 << 20},
+    {"name": "yarn", "argv": ["yarn", "cache", "clean"], "busy": ("yarn",), "where": clean_asked("yarn", "cache", "dir"), "ready": clean_yarn_classic,
+     "minBytes": 256 << 20},
+    {"name": "bun", "argv": ["bun", "pm", "cache", "rm"], "busy": ("bun",), "where": clean_env_dir("BUN_INSTALL_CACHE_DIR", ".bun/install/cache"),
+     "minBytes": 256 << 20},
     {"name": "uv", "argv": ["uv", "cache", "prune"], "busy": ("uv", "uvx"), "where": clean_asked("uv", "cache", "dir"),
-     "argvLarge": ["uv", "cache", "clean"], "largeBytes": 2 << 30},
-    {"name": "pip", "argv": ["pip3", "cache", "purge"], "busy": ("pip", "pip3"), "where": clean_asked("pip3", "cache", "dir")},
-    {"name": "go", "argv": ["go", "clean", "-cache", "-testcache", "-fuzzcache"], "busy": ("go",), "where": clean_asked("go", "env", "GOCACHE")},
-    {"name": "homebrew", "argv": ["brew", "cleanup", "--prune=all"], "busy": ("brew",), "where": clean_asked("brew", "--cache")},
+     "argvLarge": ["uv", "cache", "clean"], "largeBytes": 2 << 30, "minBytes": 256 << 20},
+    {"name": "pip", "argv": ["pip3", "cache", "purge"], "busy": ("pip", "pip3"), "where": clean_asked("pip3", "cache", "dir"), "minBytes": 256 << 20},
+    {"name": "go", "argv": ["go", "clean", "-cache", "-testcache", "-fuzzcache"], "busy": ("go",), "where": clean_asked("go", "env", "GOCACHE"),
+     "minBytes": 256 << 20},
+    {"name": "homebrew", "argv": ["brew", "cleanup", "--prune=all"], "busy": ("brew",), "where": clean_asked("brew", "--cache"), "minBytes": 256 << 20},
     {"name": "simulators", "deep": True, "argv": ["xcrun", "simctl", "delete", "unavailable"], "busy": ("simulator",), "ready": clean_simctl},
     {"name": "docker-build-cache", "argv": ["docker", "builder", "prune", "-af"], "busy": (), "ready": clean_docker_ready},
     {"name": "go-modules", "deep": True, "argv": ["go", "clean", "-modcache"], "busy": ("go", "gopls"), "where": clean_asked("go", "env", "GOMODCACHE")},
@@ -2848,7 +2852,7 @@ def clean_overflow_gates(entry: dict, table: dict | None) -> None:
         raise ReapRefused("repository-in-home-above" + (":git-dir-gone" if home_broken else ""))
     if entry.get("regen"):
         for job in entry["jobs"]:   # a folder of a job that is not finished (it may be coming back) is never swept
-            status, _, unknown = clean_coord_status(entry["command"], job, table is None)
+            status, _, unknown = clean_coord_status(entry["command"], job, table is None, entry.get("listCommand"))
             if unknown:
                 raise ReapRefused(unknown)
             if status not in CLEAN_COORD_FINISHED:
@@ -2860,7 +2864,7 @@ def clean_overflow_gates(entry: dict, table: dict | None) -> None:
         clean_stale_tree(path, CLEAN_COORD_QUIET_HOURS, fresh=table is None)
         return
     for job in entry["jobs"]:
-        status, active, unknown = clean_coord_status(entry["command"], job, table is None)
+        status, active, unknown = clean_coord_status(entry["command"], job, table is None, entry.get("listCommand"))
         if unknown:
             raise ReapRefused(unknown)
         if status not in CLEAN_COORD_FINISHED:
@@ -2883,10 +2887,13 @@ def clean_overflow_entries(errors: list, settings: dict, add) -> None:
     overflow = reap_overflow_home()
     if not overflow:
         return
+    # Planning asks the job list once, like coordinator-outputs; only a miss and the fresh pre-removal check ask per job
+    # (156 per-job status calls cost ~55 s of one pass on 2026-12-02).
+    list_cmd = list(settings["coordinatorJobListCommand"]) if settings.get("coordinatorJobListCommand") else None
     for path, kind in clean_regen_find(overflow, errors):
         jobs = reap_job_ids(*Path(os.path.relpath(path, overflow)).parts)
         add("overflow-retention", path, os.path.dirname(path), regen=kind, idleHours=CLEAN_COORD_QUIET_HOURS, jobs=jobs,
-            command=list(settings["coordinatorJobCommand"]))
+            command=list(settings["coordinatorJobCommand"]), listCommand=list_cmd)
     days = reap_policy_days("archiveExpiryDays", 30)
     if days <= 0:
         return
@@ -2902,7 +2909,8 @@ def clean_overflow_entries(errors: list, settings: dict, add) -> None:
         for child in clean_scan(mirror, "overflow-retention", errors):
             jobs = reap_job_ids(child.name)
             if jobs and not reap_protected(child.name) and clean_directory(child, "overflow-retention", errors):
-                add("overflow-retention", child.path, mirror, job=jobs[0], jobs=jobs, days=days, command=list(settings["coordinatorJobCommand"]))
+                add("overflow-retention", child.path, mirror, job=jobs[0], jobs=jobs, days=days, command=list(settings["coordinatorJobCommand"]),
+                    listCommand=list_cmd)
 
 
 def clean_overflow_unlink(entry: dict) -> None:
@@ -3768,6 +3776,15 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
     ctx = {"run": run_id, **({"table": table, "git": {}, "sizeBudget": 20} if dry_run else {})}  # a removal sizes with the engine's own budget
     with db() as conn:
         jobs = rows(conn, "SELECT * FROM jobs WHERE status IN ('done','failed','cancelled','interrupted') ORDER BY finished_at")
+        # One snapshot of what unfinished jobs claim, for this rung's whole sweep: each job's blocker check re-scanned every
+        # unfinished job (~2,400 scans, ~145 s, so a dry rung ran out of time before looking at one job; 2026-12-02). A claim
+        # made after this snapshot is still refused: removal asks reap_authority, on fresh records, before anything goes.
+        try:
+            with reap_escalated(windows, spec["pinned"] or None, spec["keepUnsaved"]):  # the rung's own pin window, as each check had
+                blockers = reap_blocker_index(conn)
+        except (HostError, OSError, ValueError, sqlite3.Error, ReapRefused) as error:
+            out["incomplete"] = "job-sweep-unavailable:" + reap_named(error)
+            return out
     # Only jobs that still hold something: a cache folder, a named clone, or a declared worktree on disk. Thousands of finished jobs
     # hold nothing; walking them oldest first spent the whole time budget before reaching the recent jobs that hold the space
     # (0.24.4: 4,600 jobs, `job-sweep-time-limit` with 0 jobs looked at, 10 GB of concluded jobs' folders kept).
@@ -3789,7 +3806,7 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
             break
         lock = None
         try:
-            with reap_escalated(windows, spec["pinned"] or None, spec["keepUnsaved"]), db() as conn:
+            with reap_escalated(windows, spec["pinned"] or None, spec["keepUnsaved"]), db() as conn, reap_blocker_scope(conn, blockers):
                 clock = reap_job_finished_clock(conn, job)
                 if not clock or (now() - clock < spec["hours"] * 3600 and not reap_job_concluded(conn, job)):
                     continue

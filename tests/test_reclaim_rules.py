@@ -328,7 +328,7 @@ class PackageCaches(Reclaim):
         self.put(cache, "wheels/a.whl", os.urandom(2 << 20))
         npm_cache = self.tmp / "npm-cache"
         self.put(npm_cache, "index", b"x" * 4096)
-        tools = (self.tool("uv", where=lambda: [str(cache)], largeBytes=1 << 20), self.tool("npm", where=lambda: [str(npm_cache)]))
+        tools = (self.tool("uv", where=lambda: [str(cache)], largeBytes=1 << 20, minBytes=1 << 10), self.tool("npm", where=lambda: [str(npm_cache)]))
         with mock.patch.object(clean, "CLEAN_TOOLS", tools), mock.patch.object(clean, "clean_running", lambda: set()):
             planned = self.run_clean("uv", "npm", dry=True)
             shown = {i["name"]: i for i in planned["items"]}
@@ -336,7 +336,7 @@ class PackageCaches(Reclaim):
             self.assertTrue(shown["npm"]["keep"].startswith("below-threshold:"))
             self.run_clean("uv", "npm")
             self.assertEqual(log.read_text(), "uv cache clean\n")
-        with mock.patch.object(clean, "CLEAN_TOOLS", (self.tool("uv", where=lambda: [str(cache)]),)), \
+        with mock.patch.object(clean, "CLEAN_TOOLS", (self.tool("uv", where=lambda: [str(cache)], minBytes=1 << 10),)), \
                 mock.patch.object(clean, "clean_running", lambda: set()):
             self.run_clean("uv")   # under 2 GB: the routine prune
             self.assertEqual(log.read_text().splitlines()[-1], "uv cache prune")
