@@ -201,3 +201,19 @@ class TestStatusWalkPerfAndEquivalence(Home):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SizeDeadlineEveryEntry(unittest.TestCase):
+    def test_size_deadline_is_checked_before_every_entry(self):
+        import tempfile
+        from unittest import mock
+        from trimreaper import core
+        with tempfile.TemporaryDirectory() as raw:
+            tmp = os.path.realpath(raw)
+            for i in range(3):
+                open(os.path.join(tmp, f"f{i}"), "w").close()
+            clock = iter([0.0, 0.0] + [100.0] * 50)
+            with mock.patch.object(core.time, "monotonic", side_effect=lambda: next(clock)):
+                out = core.reap_metadata_size(tmp, 10)
+            self.assertFalse(out["complete"])
+            self.assertEqual(out["reason"], "size-time-limit")

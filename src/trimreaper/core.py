@@ -1554,9 +1554,9 @@ def reap_metadata_size(path: str, seconds: float = 120, entry_limit: int = REAP_
         subdirs = []
         with _scandir(fd) as entries:
             for entry in entries:
-                listed += 1
-                if (listed & 63) == 0 and _monotonic() > deadline:
+                if _monotonic() > deadline:  # every entry, as before 0.28: a bounded pass stops exactly at its deadline
                     raise ReapRefused("size-time-limit")
+                listed += 1
                 if listed > entry_limit:
                     raise ReapRefused("size-entry-limit")
                 name = entry.name

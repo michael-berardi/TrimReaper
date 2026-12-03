@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.1 (2026-12-02)
+
+- **Size scans stop exactly at their time limit again.** 0.28.0 checked the sizing deadline only every 64 entries, so a pass could run past its limit and report a size as complete. The deadline is checked before every entry again, as in 0.27.
+
 ## 0.28.0 (2026-12-02)
 
 - **`status` and `status --items` run about 2.5x faster** (measured 8.5 s -> 3.3 s on a machine with ~120 tracked items; same results). Details: Eliminated duplicate tree walks in `reap_item_strict` audit mode (sharing one descriptor-relative walk for `reap_protected_scan` + sizing, making `reap_vendored_templates` lazy on protected-leaf hit, reusing listing `idleProof`, and skipping redundant audit-mode TOCTOU re-walks while keeping every deletion/dry-run check intact), added ASCII fast paths to `reap_fold`/`reap_protected`/`reap_is_git`, used `DirEntry.stat(follow_symlinks=False)` in `reap_fd_walk`, `reap_metadata_size`, and `reap_git_clean_walk` with memoized ancestor checks, batched `git rev-parse` probes in `reap_git_repo_checks`, pre-folded `reap_process_table()`, and overlapped `lsof`/`ps` with bounded thread-pool `agent-scratch` auditing.

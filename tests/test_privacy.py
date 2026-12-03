@@ -31,8 +31,10 @@ FORBIDDEN_ENDPOINT = re.compile(
 
 class Privacy(unittest.TestCase):
     def test_version_matches_the_release_entry(self):
-        self.assertEqual(__version__, "0.27.1")
-        self.assertIn("## 0.27.1 (2026-11-30)", (ROOT / "CHANGELOG.md").read_text())
+        # The newest CHANGELOG release heading must name the package version (no hand-edited pin to forget).
+        heading = re.search(r"(?m)^## (\d+\.\d+\.\d+) \(\d{4}-\d{2}-\d{2}\)$", (ROOT / "CHANGELOG.md").read_text())
+        self.assertIsNotNone(heading, "CHANGELOG.md has no dated release heading")
+        self.assertEqual(__version__, heading.group(1))
 
     def test_no_telemetry_package_or_endpoint_in_shipped_code(self):
         for path in SOURCE_FILES:
