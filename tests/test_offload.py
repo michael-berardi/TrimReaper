@@ -677,3 +677,78 @@ class OffloadGoal(Base):
                 with self.assertRaisesRegex(host.HostError, "offload.toPercent"):
                     offload.check({"root": "/Volumes/X/Overflow", "toPercent": bad}, Path("config.json"))
         offload.check({"root": "/Volumes/X/Overflow", "toPercent": 80}, Path("config.json"))
+
+
+class LocalModelWeightsAndPartials(Base):
+    """Offload never moves local model weights (`~/Models` or `.gguf`/`.safetensors` folders) and cleans stale `.offload-*.partial` dirs."""
+
+    def test_models_dir_and_model_weight_folders_are_never_offloaded(self):
+        models_child = self.home / "Models" / "qwen4-35b"
+        gguf_outside = self.home / ".cache" / "weights" / "local-gguf"
+        safe_outside = self.home / ".cache" / "weights" / "local-safetensors"
+        normal_dir = self.home / ".cache" / "weights" / "ordinary-cache"
+        self.put(models_child, "config.json", b"a" * 8000)
+        self.put(gguf_outside, "model-Q4.gguf", b"b" * 8000)
+        self.put(safe_outside, "shards/model-00001.safetensors", b"c" * 8000)
+        self.put(normal_dir, "data.bin", b"d" * 8000)
+        for p in (models_child, gguf_outside, safe_outside, normal_dir):
+            self.age(p, 5)
+        self.write_config({"offload": {
+            "root": str(self.root), "minFreeGB": 0, "quietMinutes": 60,
+            "sources": [
+                {"path": "~/Models", "children": True, "minMB": 0},
+                {"path": "~/.cache/weights", "children": True, "minMB": 0},
+            ],
+        }})
+        with mock.patch.object(offload, "tree_stats", side_effect=REAL_TREE_STATS), \
+                mock.patch.object(offload, "changed_entry", side_effect=lambda info: info.st_mtime), \
+                mock.patch.object(offload, "reads_recorded", return_value="noatime"):
+            out = offload.offload_pass(everything=True)
+        moved_paths = {m["path"] for m in out["moved"]}
+        kept_by_path = {k["path"]: k["why"] for k in out["kept"]}
+        self.assertIn(str(normal_dir), moved_paths, out)
+        self.assertTrue(normal_dir.is_symlink())
+        self.assertFalse(models_child.is_symlink())
+        self.assertFalse(gguf_outside.is_symlink())
+        self.assertFalse(safe_outside.is_symlink())
+        self.assertEqual(kept_by_path.get(str(models_child)), "local-model-weights:models-dir")
+        self.assertEqual(kept_by_path.get(str(gguf_outside)), "local-model-weights:.gguf")
+        self.assertEqual(kept_by_path.get(str(safe_outside)), "local-model-weights:.safetensors")
+
+    def test_stale_offload_partials_are_pruned_and_live_or_protected_kept(self):
+        self.write_config({"offload": {
+            "root": str(self.root), "minFreeGB": 0, "quietMinutes": 60,
+            "sources": [{"path": "~/.cache/jobs", "children": True, "minMB": 0}],
+        }})
+        mirror_base = self.root / "home" / ".cache" / "jobs"
+        mirror_base.mkdir(parents=True, exist_ok=True)
+        (self.root / "README.txt").write_text("ok\n")
+        stale_plain = mirror_base / ".offload-old-job.partial"
+        stale_dead_pid = mirror_base / ".offload-crashed.999999.partial"
+        live_pid = mirror_base / f".offload-active.{os.getpid()}.partial"
+        protected_partial = mirror_base / ".offload-secret.partial"
+        models_partial = self.root / "home" / "Models" / ".offload-swift.partial"
+        for d in (stale_plain, stale_dead_pid, live_pid, protected_partial, models_partial):
+            self.put(d, "blob.bin", b"x" * 8000)
+            self.age(d, 5)
+        self.put(protected_partial, "wt/.env.local", b"KEY=1\n")
+        self.age(protected_partial, 5)
+        with mock.patch.object(offload, "tree_stats", side_effect=REAL_TREE_STATS), \
+                mock.patch.object(offload, "changed_entry", side_effect=lambda info: info.st_mtime), \
+                mock.patch.object(offload, "_pid_alive", side_effect=lambda pid: pid == os.getpid()):
+            dry = offload.prune_dangling(dry_run=True)
+            dry_paths = {p["path"] for p in dry["partials"]["pruned"]}
+            self.assertIn(str(stale_plain), dry_paths, dry)
+            self.assertIn(str(stale_dead_pid), dry_paths, dry)
+            self.assertIn(str(models_partial), dry_paths, dry)
+            self.assertNotIn(str(live_pid), dry_paths, dry)
+            self.assertNotIn(str(protected_partial), dry_paths, dry)
+            self.assertTrue(stale_plain.exists())
+            res = offload.prune_dangling(dry_run=False)
+        self.assertFalse(stale_plain.exists(), res)
+        self.assertFalse(stale_dead_pid.exists(), res)
+        self.assertFalse(models_partial.exists(), res)
+        self.assertTrue(live_pid.exists(), res)
+        self.assertTrue(protected_partial.exists(), res)
+        self.assertGreater(res["partials"]["prunedBytes"], 0)
+

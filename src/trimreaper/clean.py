@@ -1916,11 +1916,19 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
             clean_tagged_live_job(target)
             clean_rust_busy_gate(entry)
             clean_stale_tree(path, entry.get("idleHours", CLEAN_POLICY["taggedCacheIdleHours"]), fresh=table is None, strict=True)
+            if entry.get("checkReleaseLike"):
+                found = clean_release_like(path)
+                if found:
+                    raise ReapRefused("release-artifact:" + found)
             clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
             clean_once(("folder", target), lambda: clean_folder_gates(target), table is None)
         else:
             clean_repository_output_gates(entry, table)
-            if "clean" not in (entry.get("proof") or CLEAN_OUTPUT_PROOF) and entry.get("idleHours"):  # a dirty or stashed repo: only an idle one
+            if entry.get("checkReleaseLike"):
+                found = clean_release_like(path)
+                if found:
+                    raise ReapRefused("release-artifact:" + found)
+            if not entry.get("scratchTarget") and "clean" not in (entry.get("proof") or CLEAN_OUTPUT_PROOF) and entry.get("idleHours"):  # a dirty or stashed repo: only an idle one
                 idle = clean_repo_idle_hours(entry["repo"], table is None)
                 if idle < entry["idleHours"]:
                     raise ReapRefused(f"recent:{idle:.0f}h-of-{entry['idleHours']}h")
@@ -1973,30 +1981,45 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
         entries.append({"name": name, "kind": "debris", "path": path, "root": root, "paths": [path], "tier": "safe", **extra})
     if "rust-build-output" in only:
         relaxed = {"proof": proof, "idleHours": idle_hours} if proof != CLEAN_OUTPUT_PROOF else {}
+        scratch_root = reap_canon(reap_agent_scratch_root())
         seen_targets = set()
         for target, repo in clean_rust_targets(errors):
-            seen_targets.add(reap_canon(target))
+            canon_target = reap_canon(target)
+            seen_targets.add(canon_target)
+            in_scratch = bool(scratch_root and reap_inside(canon_target, scratch_root))
+            target_opts = {"proof": ("ignored", "untracked"), "scratchTarget": True} if in_scratch else relaxed
             debug = os.path.join(target, "debug")
             if os.path.isdir(debug) and not os.path.islink(debug):
-                add("rust-build-output", debug, target, target=target, repo=repo, **relaxed)
+                add("rust-build-output", debug, target, target=target, repo=repo, **target_opts)
             for profile in clean_scan(target, "rust-build-output", errors):
-                path = os.path.join(profile.path, "incremental")
-                if profile.name != "debug" and clean_directory(profile, "rust-build-output", errors) and not reap_protected(profile.name) \
-                        and os.path.isdir(path) and not os.path.islink(path):
-                    add("rust-build-output", path, target, target=target, repo=repo, **relaxed)
+                if profile.name == "debug" or not clean_directory(profile, "rust-build-output", errors) or reap_protected(profile.name):
+                    continue
+                subs = ("incremental", "deps", "build") if in_scratch else ("incremental",)
+                for sub in subs:
+                    path = os.path.join(profile.path, sub)
+                    if os.path.isdir(path) and not os.path.islink(path):
+                        extra = {"checkReleaseLike": True} if sub == "build" else {}
+                        add("rust-build-output", path, target, target=target, repo=repo, **extra, **target_opts)
         detached_hours = rung["taggedHours"] if rung else CLEAN_POLICY["taggedCacheIdleHours"]
         if detached_hours:
             for target, _ in clean_detached_rust_targets(errors):
-                if reap_canon(target) in seen_targets:
+                canon_target = reap_canon(target)
+                if canon_target in seen_targets:
                     continue
+                in_scratch = bool(scratch_root and reap_inside(canon_target, scratch_root))
+                entry_hours = quiet if in_scratch else detached_hours
                 debug = os.path.join(target, "debug")
                 if os.path.isdir(debug) and not os.path.islink(debug):
-                    add("rust-build-output", debug, target, target=target, detached=True, idleHours=detached_hours)
+                    add("rust-build-output", debug, target, target=target, detached=True, idleHours=entry_hours)
                 for profile in clean_scan(target, "rust-build-output", errors):
-                    path = os.path.join(profile.path, "incremental")
-                    if profile.name != "debug" and clean_directory(profile, "rust-build-output", errors) and not reap_protected(profile.name) \
-                            and os.path.isdir(path) and not os.path.islink(path):
-                        add("rust-build-output", path, target, target=target, detached=True, idleHours=detached_hours)
+                    if profile.name == "debug" or not clean_directory(profile, "rust-build-output", errors) or reap_protected(profile.name):
+                        continue
+                    subs = ("incremental", "deps", "build") if in_scratch else ("incremental",)
+                    for sub in subs:
+                        path = os.path.join(profile.path, sub)
+                        if os.path.isdir(path) and not os.path.islink(path):
+                            extra = {"checkReleaseLike": True} if sub == "build" else {}
+                            add("rust-build-output", path, target, target=target, detached=True, idleHours=entry_hours, **extra)
     if "project-dependencies" in only and idle_hours:
         for path, repo in clean_project_outputs(errors, wide):
             add("project-dependencies", path, os.path.dirname(path), repo=repo, idleHours=idle_hours, proof=proof)

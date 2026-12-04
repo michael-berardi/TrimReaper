@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.4 (2026-12-04)
+
+- **Offload never moves local model weights.** `offload` now refuses `~/Models` (and any subfolder below it, `local-model-weights:models-dir`) as well as any folder holding `.gguf` or `.safetensors` weights (`local-model-weights:.gguf` / `local-model-weights:.safetensors`), so a local inference server is never silently served over a symlink from slow external storage.
+- **Offload cleans stale `.offload-*.partial` staging folders.** Both `offload run` and `offload prune-dangling` now prune stale `.offload-*.partial` directories and symlinks left under `offload.root/home` by crashed or interrupted passes, while keeping partials whose embedded PID is still alive, recent non-PID partials, open-handle partials, and any partial containing a protected leaf (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`).
+- **`rust-build-output` reclaims idle Cargo `release/deps` and `release/build` in agent scratch worktrees.** Inside `scratchRoot`, Cargo `target/<profile>/deps` and `target/<profile>/build` are now reclaimed alongside `debug` and `incremental` once the output itself has been quiet for `regenQuietHours` (2 hours; 30 minutes at emergency), even when the scratch worktree has uncommitted edits, while keeping release binaries, release bundles, and any `build` dir holding release-like artifacts.
+
 ## 0.28.3 (2026-12-03)
 
 - **`clean` stops repeating work whose answer cannot have changed** (same decisions; every deletion check still runs fresh before removal). Measured on the operator machine: a dry `clean` went from 242 s to 90 s on the same database snapshot, with the same candidates and keep reasons, and the job sweep now finishes its rungs instead of hitting its 40 s limit before looking at one job.

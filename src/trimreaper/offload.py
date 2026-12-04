@@ -53,6 +53,10 @@ from . import clean, core, host
 DAY = 86400
 WALK_ENTRIES = 400_000
 WALK_SECONDS = 20
+MODEL_WEIGHT_EXTS = (".gguf", ".safetensors")
+PARTIAL_RE = re.compile(r"^\.offload-.+?(?:\.(\d+))?\.partial$")
+PARTIAL_QUIET_SECONDS = 3600
+PARTIAL_SCAN_DEPTH = 4
 JOB_NAME = re.compile(r"[Jj]-?(\d{4,5})")
 FINISHED = {"done", "failed", "cancelled"}
 LIVE = {"queued", "approved", "running", "blocked"}  # parked and interrupted jobs are idle: the quiet rule decides
@@ -182,7 +186,7 @@ def tree_stats(path: Path) -> dict:
     this tool's own git probes read), the git repositories (folders holding a `.git` entry) and any non-copyable special
     file (socket, FIFO, device node) of a tree; never follows links. `complete` False when a bound hit."""
     start, entries, size, newest, read = time.time(), 0, 0, 0.0, 0.0
-    stack, complete, repos, special = [(str(path), False)], True, [], None
+    stack, complete, repos, special, model_weight = [(str(path), False)], True, [], None, None
     while stack:
         current, metadata = stack.pop()
         try:
@@ -193,6 +197,12 @@ def tree_stats(path: Path) -> dict:
                 size += info.st_blocks * 512
                 if not metadata:
                     read = max(read, info.st_atime)
+                if model_weight is None:
+                    lower_name = os.path.basename(current).lower()
+                    for ext in MODEL_WEIGHT_EXTS:
+                        if lower_name.endswith(ext):
+                            model_weight = ext
+                            break
             elif stat.S_ISDIR(info.st_mode):
                 with os.scandir(current) as it:
                     for entry in it:
@@ -211,7 +221,8 @@ def tree_stats(path: Path) -> dict:
         if entries > WALK_ENTRIES or time.time() - start > WALK_SECONDS:
             complete = False
             break
-    return {"entries": entries, "bytes": size, "newest": newest, "read": read, "repos": repos, "special": special, "complete": complete}
+    return {"entries": entries, "bytes": size, "newest": newest, "read": read, "repos": repos, "special": special,
+            "modelWeight": model_weight, "complete": complete}
 
 
 def changed_entry(info: os.stat_result) -> float:
@@ -567,6 +578,25 @@ def enclosing_checkout_refusal(path: Path, parent: Path | None) -> str | None:
     return f"tracked-in-checkout:{repo.name}" if out.strip("\0").strip() else None
 
 
+def model_weight_refusal(path: Path, stats: dict) -> str | None:
+    """Refuse to offload local model weights (`~/Models` or any folder holding `.gguf`/`.safetensors` weights) so a
+    local inference server is never silently served over a symlink from a slow external disk."""
+    models_root = host.expand("~/Models")
+    try:
+        canon_path = Path(os.path.realpath(path))
+        canon_models = Path(os.path.realpath(models_root))
+        if canon_path == canon_models or canon_models in canon_path.parents:
+            return "local-model-weights:models-dir"
+    except OSError:
+        pass
+    if path == models_root or models_root in path.parents:
+        return "local-model-weights:models-dir"
+    weight = stats.get("modelWeight")
+    if weight:
+        return f"local-model-weights:{weight}"
+    return None
+
+
 def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) -> str | None:
     path = item["path"]
     if path.is_symlink():
@@ -575,6 +605,9 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
         return "not-a-folder"
     if core.reap_protected(path.name):
         return "protected"
+    model_kept = model_weight_refusal(path, stats)
+    if model_kept:
+        return model_kept
     kept = fixture_refusal(path)
     if kept:
         return kept
@@ -837,6 +870,7 @@ def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None,
     statuses = job_statuses(cfg)
     returned = bring_back_live(cfg, statuses, dry_run)
     orphans = prune_orphans(cfg, statuses, dry_run) if not only else {"pruned": [], "prunedBytes": 0, "kept": [], "keptCount": 0, "errors": []}
+    partials = prune_stale_partials(cfg, dry_run) if not only else {"pruned": [], "prunedBytes": 0, "kept": [], "keptCount": 0, "errors": []}
     free = shutil.disk_usage(mount_of(root)).free
     floor = int(cfg["minFreeGB"] * 1024 ** 3)
     table = core.reap_process_table()
@@ -897,12 +931,13 @@ def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None,
             planned_bytes += item["bytes"]
         except (host.HostError, core.ReapRefused, OSError) as error:
             errors.append(f"{item['path']}: {error}")
-    errors = orphans["errors"] + regen["errors"] + errors
+    errors = orphans["errors"] + partials["errors"] + regen["errors"] + errors
     return {"root": str(root), "dryRun": dry_run, "movedBytes": planned_bytes, "moved": moved,
             "regenerable": {"dryRun": dry_run, "count": len(regen["deleted"]), "bytes": regen["deletedBytes"], "deleted": regen["deleted"][:200],
                             "kept": regen["kept"][:60], "keptCount": len(regen["kept"])}, "returned": returned, "kept": kept[:60],
             "keptCount": len(kept), "errors": errors, "disk": host.disk_state(),
-            "orphans": {k: orphans[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")}}
+            "orphans": {k: orphans[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")},
+            "partials": {k: partials[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")}}
 
 
 def mirrors_of(cfg: dict):
@@ -1046,6 +1081,119 @@ def bring_back_live(cfg: dict, statuses: dict, dry_run: bool) -> list:
     return back
 
 
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+
+
+def partials_of(cfg: dict) -> list[Path]:
+    """Bounded discovery of `.offload-*.partial` entries left under `offload.root/home` by crashed or interrupted passes."""
+    mirror_home = cfg["root"] / "home"
+    if mirror_home.is_symlink() or not mirror_home.is_dir():
+        return []
+    found, stack, count = [], [(mirror_home, 0)], 0
+    while stack:
+        folder, depth = stack.pop()
+        if depth >= PARTIAL_SCAN_DEPTH:
+            continue
+        try:
+            with os.scandir(folder) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            continue
+        for entry in entries:
+            count += 1
+            if count > WALK_ENTRIES:
+                return sorted(found)
+            name = entry.name
+            if PARTIAL_RE.match(name):
+                found.append(Path(entry.path))
+                continue
+            if name.startswith(".offload-") or core.reap_protected(name) or core.reap_is_git(name):
+                continue
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append((Path(entry.path), depth + 1))
+            except OSError:
+                continue
+    return sorted(found)
+
+
+def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, quiet_seconds: float = PARTIAL_QUIET_SECONDS) -> dict:
+    """Remove stale `.offload-*.partial` staging folders/symlinks under `offload.root/home` left behind by interrupted
+    copies. Keeps any partial whose embedded PID is still alive, any recent non-PID partial, any partial held open by a
+    process, and any partial containing a protected leaf (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`)."""
+    now = time.time() if now is None else now
+    pruned, kept, errors, freed = [], [], [], 0
+    table = None
+    for partial in partials_of(cfg):
+        match = PARTIAL_RE.match(partial.name)
+        if not match:
+            continue
+        pid_str = match.group(1)
+        if pid_str is not None and _pid_alive(int(pid_str)):
+            kept.append({"path": str(partial), "why": f"live-pid:{pid_str}"})
+            continue
+        try:
+            info = os.lstat(partial)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{partial}: {error}")
+            continue
+        is_link = stat.S_ISLNK(info.st_mode)
+        is_dir = stat.S_ISDIR(info.st_mode)
+        if not is_link and not is_dir:
+            continue
+        size = 0
+        if is_dir:
+            stats = tree_stats(partial)
+            if not stats["complete"]:
+                kept.append({"path": str(partial), "why": "walk-incomplete"})
+                continue
+            if pid_str is None and now - stats["newest"] < quiet_seconds:
+                kept.append({"path": str(partial), "why": "recent-partial"})
+                continue
+            try:
+                core.reap_protected_scan(str(partial), allow_git=True)
+            except core.ReapRefused as refused:
+                kept.append({"path": str(partial), "why": str(refused)})
+                continue
+            try:
+                table = table or core.reap_process_table()
+                core.reap_holders(str(partial), str(partial), table)
+            except core.ReapRefused as refused:
+                kept.append({"path": str(partial), "why": str(refused)})
+                continue
+            size = stats["bytes"]
+        elif pid_str is None and now - changed_entry(info) < quiet_seconds:
+            kept.append({"path": str(partial), "why": "recent-partial"})
+            continue
+        if dry_run:
+            pruned.append({"path": str(partial), "bytes": size, "pruned": False})
+            continue
+        try:
+            core.reap_receipt({"kind": "offload-partial-prune-plan", "path": str(partial), "bytes": size})
+            if is_link:
+                os.unlink(partial)
+            else:
+                shutil.rmtree(partial)
+            core.reap_receipt({"kind": "offload-partial-prune-done", "path": str(partial), "bytes": size})
+        except (OSError, core.ReapRefused) as error:
+            errors.append(f"{partial}: {error}")
+            continue
+        freed += size
+        pruned.append({"path": str(partial), "bytes": size, "pruned": True})
+    return {"pruned": pruned, "prunedBytes": freed, "kept": kept[:60], "keptCount": len(kept), "errors": errors}
+
+
 def prune_dangling(dry_run: bool = False) -> dict:
     """Remove broken offload symlinks in home whose leaf target inside a verified, initialized `offload.root/home`
     no longer exists. Fails closed if the overflow volume is unmounted, `offload.root` (or its `home/` mirror and
@@ -1106,7 +1254,14 @@ def prune_dangling(dry_run: bool = False) -> dict:
             pruned.append({"path": str(link), "to": target, "pruned": True})
         except OSError as error:
             errors.append(f"{link}: {error}")
-    return {"root": str(root), "dryRun": dry_run, "prunedCount": len(pruned), "pruned": pruned, "keptCount": len(kept), "kept": kept[:60], "errors": errors}
+    if dry_run:
+        partials = prune_stale_partials(cfg, True)
+    else:
+        with offload_lock() as acquired:
+            partials = prune_stale_partials(cfg, False) if acquired else {"pruned": [], "prunedBytes": 0, "kept": [], "keptCount": 0, "errors": ["offload-busy: skipped partial pruning"]}
+    errors = errors + partials["errors"]
+    return {"root": str(root), "dryRun": dry_run, "prunedCount": len(pruned), "pruned": pruned, "keptCount": len(kept), "kept": kept[:60],
+            "partials": {k: partials[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")}, "errors": errors}
 
 
 def status() -> dict:

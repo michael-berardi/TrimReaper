@@ -65,6 +65,40 @@ class RegenInScratch(ScratchHome):
         self.cli("clean", "--only", "project-dependencies,rust-build-output")
         self.assertTrue(note.exists())
 
+    def test_idle_scratch_cargo_release_deps_and_build_are_reclaimed_even_when_worktree_dirty(self):
+        wt = self.scratch_repo("rust-scratch")
+        self.put(wt, ".gitignore", b"target/\n")
+        self.git(wt, "add", ".gitignore")
+        self.git(wt, "commit", "-q", "-m", "ignore target")
+        self.put(wt, "README.md", b"uncommitted edit\n")   # dirty worktree; target/ is still regenerable
+        target = wt / "src-tauri" / "target"
+        self.put(target, "release/deps/libfoo.rlib", b"r" * 4096)
+        self.put(target, "release/build/foo-123/out", b"b" * 4096)
+        self.put(target, "release/app", b"bin")
+        self.put(target, "release/bundle/App.app/Contents/binary", b"bundle")
+        self.age(target, 1)
+        with mock.patch.object(clean, "clean_running", lambda: set()):
+            out = self.cli("clean", "--only", "rust-build-output")
+        self.assertFalse((target / "release" / "deps").exists(), out)
+        self.assertFalse((target / "release" / "build").exists(), out)
+        self.assertTrue((target / "release" / "app").exists())
+        self.assertTrue((target / "release" / "bundle" / "App.app" / "Contents" / "binary").exists())
+        self.assertEqual((wt / "README.md").read_text(), "uncommitted edit\n")
+
+    def test_scratch_cargo_release_build_with_bundle_is_kept(self):
+        wt = self.scratch_repo("rust-scratch-bundle")
+        self.put(wt, ".gitignore", b"target/\n")
+        self.git(wt, "add", ".gitignore")
+        self.git(wt, "commit", "-q", "-m", "ignore target")
+        target = wt / "src-tauri" / "target"
+        self.put(target, "release/deps/libfoo.rlib", b"r" * 4096)
+        self.put(target, "release/build/App.app/Contents/MacOS/App", b"bundle")
+        self.age(target, 1)
+        with mock.patch.object(clean, "clean_running", lambda: set()):
+            out = self.cli("clean", "--only", "rust-build-output")
+        self.assertFalse((target / "release" / "deps").exists(), out)
+        self.assertTrue((target / "release" / "build" / "App.app").exists(), out)
+
 
 class PerTargetLocks(ScratchHome):
     def test_routine_pass_still_keeps_targets_while_any_cargo_runs(self):
