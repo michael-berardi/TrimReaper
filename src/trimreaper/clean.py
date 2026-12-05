@@ -213,6 +213,9 @@ CLEAN_OUTPUT_PROOF = ("clean", "pushed", "ignored", "untracked")
 CLEAN_IGNORED_PROOF = ("ignored", "untracked")      # regenerable output needs git to ignore it and track none of it, not a clean tree
 CLEAN_REFUSED_SECONDS = 86400    # a removal the filesystem refused is not retried for this long, unless the folder changed
 CLEAN_REFUSED_PREFIX = "clean:refused:"
+CLEAN_TOOL_PRUNE_PREFIX = "clean:tool-prune:"
+CLEAN_TOOL_PRUNE_NOOP_BYTES = 16 << 20      # freeing less than this (and <1% of the cache) counts as ~nothing
+CLEAN_TOOL_PRUNE_GROWTH_BYTES = 256 << 20   # skip re-running a no-op tool prune until the cache grows by at least this much
 CLEAN_REFUSED_CAUSES = ("removal-error:", "removal-stopped:filesystem", "removal-stopped:foreign", "removal-stopped:mountpoint",
                         "filesystem-protected", "foreign-owner", "not-owned-by-user", "mountpoint", "protected-leaf-appeared", "nested-git-appeared")
 CLEAN_JOB_REGENERABLE = re.compile(r"(?i)^(?:fixtures?|candidates?|deploy.*|release-?candidates?|.*-candidates?|candidate-.*|.*-fixtures?|fixtures?-.*|"
@@ -2982,6 +2985,73 @@ def clean_by_rule(entries: list[dict], names=()) -> dict:
 
 # ---- package caches over a size threshold ------------------------------------------------------------------------------------------
 
+def clean_tool_prune_key(name: str) -> str:
+    return CLEAN_TOOL_PRUNE_PREFIX + name
+
+
+def clean_measure_paths(paths: list[str]) -> tuple[int, bool]:
+    """Allocated bytes across existing cache paths; a path removed by the cleaner counts as 0."""
+    total, complete = 0, True
+    for path in paths:
+        if not os.path.exists(path):
+            continue
+        try:
+            size = reap_metadata_size(path, CLEAN_SIZE_SECONDS)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return total, False
+        if not size["complete"] and not os.path.exists(path):
+            continue
+        total += size["bytes"] or 0
+        complete = complete and bool(size["complete"])
+    return total, complete
+
+
+def clean_remember_tool_prune(entry: dict, before_bytes: int, after_bytes: int, reduced: int) -> None:
+    """Remember when a tool-cache prune freed ~nothing so later passes skip it until the cache grows; clear on real reduction."""
+    noop = after_bytes > 0 and (reduced == 0 or (reduced < CLEAN_TOOL_PRUNE_NOOP_BYTES and reduced * 100 < before_bytes))
+    key = clean_tool_prune_key(entry["name"])
+    try:
+        with db() as conn:
+            if noop:
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (key, json.dumps(
+                    {"at": now(), "afterBytes": after_bytes, "command": entry.get("command")})))
+            else:
+                conn.execute("DELETE FROM meta WHERE key=?", (key,))
+    except (sqlite3.Error, OSError, HostError):
+        pass
+
+
+def clean_apply_tool_prune_skips(entries: list[dict]) -> None:
+    """Skip a tool-cache prune whose last pass freed ~nothing until the cache has grown by at least CLEAN_TOOL_PRUNE_GROWTH_BYTES."""
+    candidates = [e for e in entries if e.get("kind") == "tool-cache" and "keep" not in e
+                  and e.get("sizeComplete", True) and (e.get("paths") or e.get("sizePaths"))]
+    if not candidates:
+        return
+    try:
+        with db() as conn:
+            stored = conn.execute("SELECT key, value FROM meta WHERE key LIKE ?", (CLEAN_TOOL_PRUNE_PREFIX + "%",)).fetchall()
+    except (sqlite3.Error, OSError, HostError):
+        return
+    known = {}
+    for key, value in stored:
+        try:
+            known[key] = json.loads(value)
+        except ValueError:
+            continue
+    for entry in candidates:
+        value = known.get(clean_tool_prune_key(entry["name"]))
+        if not isinstance(value, dict) or value.get("command") != entry.get("command"):
+            continue
+        last_after = value.get("afterBytes")
+        if not isinstance(last_after, (int, float)) or isinstance(last_after, bool):
+            continue
+        size = entry.get("bytes") or 0
+        if size < last_after + CLEAN_TOOL_PRUNE_GROWTH_BYTES:
+            entry["keep"] = f"prune-freed-nothing-last-pass:{size >> 20}MB-since-{int(last_after) >> 20}MB"
+
+
 def clean_tool_thresholds(entries: list[dict]) -> None:
     """A tool's cache under its `minBytes` is left alone this pass; one at or over `largeBytes` gets the tool's full cleaner
     (`uv cache clean`) instead of its routine one (`uv cache prune`). Sizes are the pass's own measurement."""
@@ -3341,6 +3411,8 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
             entry["keep"] = reason
             return
     clean_receipt("plan", entry, run_id)
+    paths = list(entry.get("paths") or entry.get("sizePaths") or [])
+    before_size = clean_measure_paths(paths) if paths else None
     before = clean_free()
     try:
         done = subprocess.run(entry.get("argv") or entry["spec"]["argv"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
@@ -3357,7 +3429,17 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
             entry["colimaTrim"] = "trimmed" if trim[0] == 0 else f"failed:exit-{trim[0]}"
     after = clean_free()
     entry["outcome"], entry["dfDeltaBytes"] = outcome, (after - before) if None not in (before, after) else None
-    clean_receipt("result", entry, run_id, outcome=outcome, dfDeltaBytes=entry["dfDeltaBytes"], colimaTrim=entry.get("colimaTrim"))
+    if outcome == "cleaned" and paths:
+        after_size = clean_measure_paths(paths)
+        if before_size and before_size[1] and after_size[1]:
+            reduced = max(0, before_size[0] - after_size[0])
+            entry["removedBytes"] = reduced
+            clean_remember_tool_prune(entry, before_size[0], after_size[0], reduced)
+        else:
+            entry["removedBytes"] = 0
+    clean_receipt("result", entry, run_id, outcome=outcome, dfDeltaBytes=entry["dfDeltaBytes"],
+                  **({"removedBytes": entry["removedBytes"]} if "removedBytes" in entry else {}),
+                  colimaTrim=entry.get("colimaTrim"))
 
 
 def clean_vet_root(entry: dict, root: str, path: str) -> None:
@@ -3970,6 +4052,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         clean_size_all(to_size)
         sizes.update({clean_entry_key(e): (e["bytes"], e["sizeComplete"]) for e in to_size})
         clean_tool_thresholds(entries)
+        clean_apply_tool_prune_skips(entries)
         entries.sort(key=lambda e: ("keep" in e, -e["bytes"]))
         found = [e for e in entries if "keep" not in e and clean_entry_key(e) not in candidate_keys]
         report_rung = {"rung": CLEAN_STEADY if steady else position, "name": rung["name"], "candidates": len(found),
@@ -4003,7 +4086,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                         clean_remember_refusal(entry, entry["keep"])
                     if entry.get("outcome") in CLEAN_DONE:
                         report_rung["done"] += 1
-                        report_rung["removedBytes"] += entry.get("bytes") or 0
+                        report_rung["removedBytes"] += entry["removedBytes"] if "removedBytes" in entry else (entry.get("bytes") or 0)
                     if entry.get("stopped"):
                         stopped = entry["stopped"]
                         held = getattr(REAP_CLEANUP_OWNER, "held", None)

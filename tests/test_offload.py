@@ -371,8 +371,27 @@ class ParentActive(KeepFolder):
         notes.rename(self.tmp / "gone")
         os.symlink(self.root / "home" / "missing", notes)
         _, kept = self.run_pass(self.table())
-        self.assertRegex(kept[str(wt)], r"^parent-active: notes link cannot be resolved")
+        self.assertRegex(kept[str(wt)], r"^parent-active: notes link cannot be resolved \(FileNotFoundError\)$")
         self.assertFalse(wt.is_symlink())
+
+    def test_dangling_sibling_link_inside_overflow_root_via_relative_path_still_keeps(self):
+        notes, wt = self.base / "J-0001" / "notes", self.base / "J-0001" / "wt"
+        notes.rename(self.tmp / "gone")
+        rel_inside = os.path.relpath(self.root / "home" / "missing", notes.parent)
+        os.symlink(rel_inside, notes)
+        _, kept = self.run_pass(self.table())
+        self.assertRegex(kept[str(wt)], r"^parent-active: notes link cannot be resolved \(FileNotFoundError\)$")
+        self.assertFalse(wt.is_symlink())
+
+    def test_dangling_sibling_link_outside_overflow_root_is_skipped(self):
+        notes, wt = self.base / "J-0001" / "notes", self.base / "J-0001" / "wt"
+        notes.rename(self.tmp / "gone")
+        # Both a relative dangling link and an absolute one outside overflow root.
+        os.symlink("sibling-project/rel/pins/missing", notes)
+        os.symlink(self.tmp / "outside-nowhere" / "missing", self.base / "J-0001" / "other-dangling")
+        _, kept = self.run_pass(self.table())
+        self.assertNotIn(str(wt), kept)
+        self.assertTrue(wt.is_symlink())
 
     def test_link_pointing_outside_the_overflow_root_is_not_scanned(self):
         notes = self.base / "J-0001" / "notes"

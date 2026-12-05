@@ -896,6 +896,70 @@ class Caches(Home):
         time.sleep(0.3)
         self.assertIn("brew", clean.clean_running())
 
+    def test_noop_tool_prune_reports_zero_removed_and_skips_until_cache_grows(self):
+        store = self.home / "pnpm-store"
+        store.mkdir()
+        keep_file = store / "kept.bin"
+        keep_file.write_bytes(b"x" * (64 << 10))
+        runs = self.home / "pnpm.runs"
+        noop = self.bin / "fake-pnpm"
+        noop.write_text(f"#!/bin/sh\necho run >> '{runs}'\n")
+        noop.chmod(0o755)
+        tools = ({"name": "pnpm", "argv": [str(noop), "store", "prune"], "busy": ("fake-pnpm-busy",),
+                  "where": lambda: [str(store)]},)
+        with mock.patch.object(clean, "CLEAN_TOOLS", tools), \
+                mock.patch.object(clean, "CLEAN_TOOL_PRUNE_GROWTH_BYTES", 16 << 10):
+            # Pass 1: prune deletes nothing -> removedBytes must be 0, not the store size.
+            out1 = self.cli("clean", "--only", "pnpm")
+            item1 = self.by_name(out1)[("pnpm", "pnpm")]
+            self.assertEqual(item1["outcome"], "cleaned", item1)
+            self.assertGreater(item1["bytes"], 0)
+            self.assertEqual(item1["removedBytes"], 0)
+            self.assertEqual(out1["summary"]["removedBytes"], 0)
+            self.assertEqual(out1["rungs"][0]["removedBytes"], 0)
+            self.assertEqual(len(runs.read_text().splitlines()), 1)
+
+            # Pass 2: store has not grown -> skipped without re-running the prune command.
+            out2 = self.cli("clean", "--only", "pnpm")
+            item2 = self.by_name(out2)[("pnpm", "pnpm")]
+            self.assertTrue(item2.get("keep", "").startswith("prune-freed-nothing-last-pass:"), item2)
+            self.assertEqual(out2["summary"]["removedBytes"], 0)
+            self.assertEqual(len(runs.read_text().splitlines()), 1)
+
+            # Pass 3: store grows past the threshold and prune actually removes the new file.
+            extra = store / "extra.bin"
+            extra.write_bytes(b"y" * (32 << 10))
+            noop.write_text(f"#!/bin/sh\necho run >> '{runs}'\nrm -f '{extra}'\n")
+            noop.chmod(0o755)
+            out3 = self.cli("clean", "--only", "pnpm")
+            item3 = self.by_name(out3)[("pnpm", "pnpm")]
+            self.assertEqual(item3["outcome"], "cleaned", item3)
+            self.assertGreater(item3["removedBytes"], 0)
+            self.assertLess(item3["removedBytes"], item3["bytes"])
+            self.assertEqual(out3["summary"]["removedBytes"], item3["removedBytes"])
+            self.assertEqual(len(runs.read_text().splitlines()), 2)
+
+            # Pass 4: previous pass freed real space, so the skip state was cleared and it is not skipped.
+            out4 = self.cli("clean", "--dry-run", "--only", "pnpm")
+            item4 = self.by_name(out4)[("pnpm", "pnpm")]
+            self.assertNotIn("keep", item4)
+
+    def test_tool_prune_that_grows_cache_never_reports_negative_removed_bytes(self):
+        store = self.home / "pnpm-grow-store"
+        store.mkdir()
+        (store / "kept.bin").write_bytes(b"x" * (32 << 10))
+        grow = self.bin / "grow-pnpm"
+        grow.write_text(f"#!/bin/sh\ndd if=/dev/zero of='{store}/added.bin' bs=1024 count=32 2>/dev/null\n")
+        grow.chmod(0o755)
+        tools = ({"name": "pnpm", "argv": [str(grow), "store", "prune"], "busy": ("fake-pnpm-busy",),
+                  "where": lambda: [str(store)]},)
+        with mock.patch.object(clean, "CLEAN_TOOLS", tools):
+            out = self.cli("clean", "--only", "pnpm")
+            item = self.by_name(out)[("pnpm", "pnpm")]
+            self.assertEqual(item["outcome"], "cleaned", item)
+            self.assertEqual(item["removedBytes"], 0)
+            self.assertEqual(out["summary"]["removedBytes"], 0)
+
 
 class Report(Home):
     def test_models_are_reported_and_never_removed(self):

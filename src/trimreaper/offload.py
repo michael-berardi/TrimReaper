@@ -427,12 +427,22 @@ def parent_active(item: dict, quiet: float, table: dict, now: float, shared: dic
             return f"parent-active: {name} scan incomplete"
     watched = [str(parent)]
     root = item.get("root")
+    root_real = os.path.realpath(root) if root is not None else None
     for name in linked:
+        link_path = parent / name
         try:
-            target = os.path.realpath(parent / name, strict=True)
+            target = os.path.realpath(link_path, strict=True)
+        except FileNotFoundError as error:
+            try:
+                unresolved = os.path.realpath(link_path, strict=False)
+            except OSError:
+                return f"parent-active: {name} link cannot be resolved ({error.__class__.__name__})"
+            if root_real is not None and not core.reap_inside(unresolved, root_real):
+                continue
+            return f"parent-active: {name} link cannot be resolved ({error.__class__.__name__})"
         except OSError as error:
             return f"parent-active: {name} link cannot be resolved ({error.__class__.__name__})"
-        if root is not None and core.reap_inside(target, os.path.realpath(root)):
+        if root_real is not None and core.reap_inside(target, root_real):
             watched.append(target)
     try:
         for place in watched:

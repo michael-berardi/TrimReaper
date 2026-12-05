@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.28.5 (2026-12-05)
+
+- **Tool-cache prunes credit only the space they actually free, and stop repeating no-op passes.** Prune-style cleaners (`pnpm store prune`, `uv cache prune`, `brew cleanup`, and the other tool cleaners with a measurable cache folder) now measure the cache's allocated size before and after running and credit only the actual reduction (`removedBytes`, never negative) instead of the entire cache size. When a prune frees almost nothing on a non-empty cache, subsequent passes skip re-running that same command (`prune-freed-nothing-last-pass`) until the cache grows by at least 256 MB, so automatic cleaning no longer reports false progress or spins on back-to-back runs.
+- **Offload skips dangling sibling symlinks that point outside the overflow root.** In `keepFolder` sources, `parent_active` previously refused every cold sibling whenever any sibling symlink had a missing target. A dangling link whose non-strict target lies outside the overflow root holds nothing and is now skipped, while a dangling link pointing into the overflow root (missing volume or removed overflow copy) still refuses with `parent-active: <name> link cannot be resolved (FileNotFoundError)`.
+
 ## 0.28.4 (2026-12-04)
 
 - **Offload never moves local model weights.** `offload` now refuses `~/Models` (and any subfolder below it, `local-model-weights:models-dir`) as well as any folder holding `.gguf` or `.safetensors` weights (`local-model-weights:.gguf` / `local-model-weights:.safetensors`), so a local inference server is never silently served over a symlink from slow external storage.
