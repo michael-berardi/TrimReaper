@@ -771,3 +771,45 @@ class LocalModelWeightsAndPartials(Base):
         self.assertTrue(protected_partial.exists(), res)
         self.assertGreater(res["partials"]["prunedBytes"], 0)
 
+
+
+class GitFetchNoise(Home):
+    """A background `git fetch` (FETCH_HEAD, objects, remote refs) is not work in the repository; a commit still is."""
+
+    def setUp(self):
+        super().setUp()
+        mtime_only = mock.patch.object(offload, "changed_entry", side_effect=lambda info: info.st_mtime)  # utime cannot age ctime
+        mtime_only.start()
+        self.addCleanup(mtime_only.stop)
+
+    def make_repo(self, name):
+        repo = self.home / name
+        for rel in (".git/objects/ab", ".git/refs/remotes/origin", ".git/refs/heads", "src"):
+            (repo / rel).mkdir(parents=True, exist_ok=True)
+        files = [repo / ".git" / "HEAD", repo / ".git" / "index", repo / ".git" / "refs" / "heads" / "main", repo / "src" / "a.txt",
+                 repo / ".git" / "FETCH_HEAD", repo / ".git" / "objects" / "ab" / "cd", repo / ".git" / "refs" / "remotes" / "origin" / "main"]
+        for f in files:
+            f.write_bytes(b"x")
+        past = time.time() - 30 * 86400
+        for current, dirs, names in os.walk(repo):
+            for n in names + dirs:
+                os.utime(os.path.join(current, n), (past, past))
+            os.utime(current, (past, past))
+        return repo
+
+    def test_fetch_only_activity_is_quiet(self):
+        repo = self.make_repo("fetched")
+        for f in (repo / ".git" / "FETCH_HEAD", repo / ".git" / "objects" / "ab" / "cd", repo / ".git" / "refs" / "remotes" / "origin" / "main"):
+            f.write_bytes(b"new")
+        cutoff = time.time() - 86400
+        self.assertLess(offload.tree_stats(repo)["newest"], cutoff)
+        self.assertEqual(offload.recent_change(str(repo), cutoff), (None, True))
+
+    def test_local_commit_still_counts(self):
+        for touched in (".git/index", ".git/HEAD", ".git/refs/heads/main"):
+            repo = self.make_repo("worked-" + touched.replace("/", "-"))
+            (repo / touched).write_bytes(b"new")
+            cutoff = time.time() - 86400
+            self.assertGreater(offload.tree_stats(repo)["newest"], cutoff, touched)
+            newest, complete = offload.recent_change(str(repo), cutoff)
+            self.assertIsNotNone(newest, touched)

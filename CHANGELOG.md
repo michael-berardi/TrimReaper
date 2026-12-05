@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.28.6 (2026-12-05)
+
+- **A background `git fetch` no longer makes a repository look busy to offload.** Inside `.git`, offload's quiet check now ignores what a fetch rewrites without anyone working in the repository (folder entries, `FETCH_HEAD`, `objects/`, remote-tracking refs and their logs). A commit, checkout or stage still counts, because it rewrites `index`, `HEAD` or `refs/heads`. Before this, a daily fetch of every repository kept all of `~/dev` inside the 14-day quiet window and nothing there was ever offloaded.
+
 ## 0.28.5 (2026-12-05)
 
 - **Tool-cache prunes credit only the space they actually free, and stop repeating no-op passes.** Prune-style cleaners (`pnpm store prune`, `uv cache prune`, `brew cleanup`, and the other tool cleaners with a measurable cache folder) now measure the cache's allocated size before and after running and credit only the actual reduction (`removedBytes`, never negative) instead of the entire cache size. When a prune frees almost nothing on a non-empty cache, subsequent passes skip re-running that same command (`prune-freed-nothing-last-pass`) until the cache grows by at least 256 MB, so automatic cleaning no longer reports false progress or spins on back-to-back runs.

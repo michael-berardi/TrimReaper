@@ -191,7 +191,8 @@ def tree_stats(path: Path) -> dict:
         current, metadata = stack.pop()
         try:
             info = os.lstat(current)
-            newest = max(newest, changed_entry(info))
+            if not (metadata and git_fetch_noise(current, info)):
+                newest = max(newest, changed_entry(info))
             entries += 1
             if stat.S_ISREG(info.st_mode):
                 size += info.st_blocks * 512
@@ -229,6 +230,20 @@ def changed_entry(info: os.stat_result) -> float:
     return max(info.st_mtime, info.st_ctime)
 
 
+GIT_FETCH_NOISE = (os.sep + "objects" + os.sep, os.sep + "refs" + os.sep + "remotes" + os.sep,
+                   os.sep + "logs" + os.sep + "refs" + os.sep + "remotes" + os.sep)
+
+
+def git_fetch_noise(current: str, info: os.stat_result) -> bool:
+    """Inside `.git` metadata, what a background `git fetch` rewrites without anyone working in the repository: folder
+    entries, FETCH_HEAD, objects and remote-tracking refs. Real local work (commit, checkout, stage, rebase) always rewrites
+    a regular file outside these (index, HEAD, refs/heads, logs/HEAD), so it is still seen. Before 0.28.6 a daily fetch of
+    every repository made all of ~/dev look changed within 14 days and nothing there was ever offloaded."""
+    if stat.S_ISDIR(info.st_mode) or os.path.basename(current) == "FETCH_HEAD":
+        return True
+    return any(part in current for part in GIT_FETCH_NOISE)
+
+
 def recent_change(path: str, cutoff: float, scan: dict | None = None, reads: bool = False) -> tuple[float | None, bool]:
     """(newest change time, complete) of a tree, stopping at the first change after `cutoff`; never follows links.
     With `reads`, a read (atime) of a regular file outside `.git` metadata after `cutoff` counts too and comes back
@@ -242,7 +257,7 @@ def recent_change(path: str, cutoff: float, scan: dict | None = None, reads: boo
         current, metadata = stack.pop()
         try:
             info = os.lstat(current)
-            if changed_entry(info) > cutoff:
+            if changed_entry(info) > cutoff and not (metadata and git_fetch_noise(current, info)):
                 return changed_entry(info), True
             if reads and not metadata and stat.S_ISREG(info.st_mode) and info.st_atime > cutoff:
                 return -info.st_atime, True
