@@ -187,7 +187,7 @@ CLEAN_FOLDERS = (
      "roots": lambda: [clean_home("Library", "Developer", "CoreSimulator", "Caches")] if os.uname().sysname == "Darwin" else []},
 )
 CLEAN_WORKTREES = "worktrees"
-CLEAN_EXTRA_NAMES = ("rust-build-output", "project-dependencies", "agent-leftovers", "browser-clones", "playwright", "dev-tool-caches",
+CLEAN_EXTRA_NAMES = ("rust-build-output", "project-dependencies", "agent-leftovers", "browser-clones", "chrome-headless", "playwright", "dev-tool-caches",
                      "darwin-user-caches", "finished-jobs", "dedupe-clones", "compress-logs", "tagged-caches", "cli-releases",
                      "coordinator-outputs", "release-scratch", "temp-build-caches", "overflow-retention")
 CLEAN_RUST_BUSY = ("cargo", "rustc", "rust-analyzer", "clippy", "clippy-driver", "cargo-clippy")
@@ -864,6 +864,7 @@ def clean_leftover_roots() -> list[tuple[str, bool]]:
 # Temp folders any tool may leave behind: a user's own folder in the shared temp folder after a day without a change, one in the per-user
 # temp folder after three days. Names the system or a running app manages there are never candidates.
 CLEAN_TEMP_IDLE_HOURS = {"shared": 24, "user": 72}
+CLEAN_TEMP_COORD_IDLE_HOURS = 48  # idle $TMPDIR/tmp*/coord copies (2 days)
 CLEAN_TEMP_ESCALATED_HOURS = 6   # from the first rung up
 # jiti is a TypeScript transpile cache that running Node tools import modules from by exact file name; removing it under a live
 # process makes the next import fail with ENOENT. It regenerates on demand and stays small, so it is never a candidate.
@@ -894,6 +895,28 @@ def clean_clone_roots() -> list[str]:
         return sorted(e.path for e in os.scandir(base) if e.name.endswith(".code_sign_clone") and e.is_dir(follow_symlinks=False))
     except OSError:
         return []
+
+
+CLEAN_CHROME_HEADLESS_IDLE_HOURS = 48
+CLEAN_UV_ARCHIVE_IDLE_HOURS = 72
+
+
+def clean_chrome_headless_roots() -> list[str]:
+    """macOS headless Chrome scoped_dir* profile and cache roots under Library/Caches and Library/Application Support."""
+    if os.uname().sysname != "Darwin":
+        return []
+    found = []
+    for parts in (("Library", "Caches", "Google", "Chrome-headless"), ("Library", "Application Support", "Google", "Chrome-headless")):
+        path = clean_home(*parts)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        try:
+            canon = reap_canon(path)
+        except OSError:
+            continue
+        if canon not in found:
+            found.append(canon)
+    return found
 
 
 CLEAN_MEMO = threading.local()   # what one pass learned about folders that its next rung would learn again (data: None outside a pass)
@@ -1958,6 +1981,19 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
             raise ReapRefused("not-owned-by-user")
         if now() - info.st_mtime < 3600:
             raise ReapRefused("recent:less-than-1h")
+    elif kind == "chrome-headless":
+        if os.lstat(path).st_uid != os.getuid():
+            raise ReapRefused("not-owned-by-user")
+        idle = entry.get("idleHours", CLEAN_CHROME_HEADLESS_IDLE_HOURS)
+        clean_stale_tree(path, idle, fresh=table is None)
+        companion = entry.get("companion")
+        if companion and os.path.isdir(companion) and not os.path.islink(companion):
+            clean_stale_tree(companion, idle, fresh=table is None)
+            reap_holders(companion, companion, table)
+    elif kind == "uv" and entry.get("uvArchive"):
+        if os.lstat(path).st_uid != os.getuid():
+            raise ReapRefused("not-owned-by-user")
+        clean_stale_tree(path, entry.get("idleHours", CLEAN_UV_ARCHIVE_IDLE_HOURS), fresh=table is None)
     else:
         if os.path.basename(path) in clean_playwright_needed(entry["root"]):
             raise ReapRefused("needed-by-playwright-install")
@@ -2077,7 +2113,12 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 if info.st_uid != os.getuid():
                     continue
                 if stat.S_ISDIR(info.st_mode):
-                    add("agent-leftovers", child.path, root, idleHours=dir_hours, tempRoot=True)
+                    entry_hours = dir_hours
+                    if child.name.startswith("tmp"):
+                        coord = os.path.join(child.path, "coord")
+                        if os.path.isdir(coord) and not os.path.islink(coord):
+                            entry_hours = min(dir_hours, CLEAN_TEMP_COORD_IDLE_HOURS)
+                    add("agent-leftovers", child.path, root, idleHours=entry_hours, tempRoot=True)
                 elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and reap_scratch_changed(info) <= file_cutoff:
                     blk = getattr(info, "st_blocks", 0) * 512 or info.st_size
                     root_files.append((child.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, blk))
@@ -2088,6 +2129,17 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
             for clone in clean_scan(root, "browser-clones", errors):
                 if clone.name.startswith("code_sign_clone.") and clean_directory(clone, "browser-clones", errors):
                     add("browser-clones", clone.path, root)
+    if "chrome-headless" in only:
+        headless_roots = clean_chrome_headless_roots()
+        for root in headless_roots:
+            others = [r for r in headless_roots if r != root]
+            for child in sorted(clean_scan(root, "chrome-headless", errors), key=lambda c: c.name):
+                if child.name.startswith("scoped_dir") and not reap_protected(child.name) \
+                        and clean_directory(child, "chrome-headless", errors):
+                    companions = [os.path.join(r, child.name) for r in others
+                                  if os.path.isdir(os.path.join(r, child.name)) and not os.path.islink(os.path.join(r, child.name))]
+                    extra = {"companion": companions[0]} if companions else {}
+                    add("chrome-headless", child.path, root, idleHours=CLEAN_CHROME_HEADLESS_IDLE_HOURS, **extra)
     if "playwright" in only:
         root = clean_home("Library", "Caches", "ms-playwright")
         needed = clean_playwright_needed(root)
@@ -3284,6 +3336,48 @@ def clean_forget_refusals() -> None:
 
 # ---- the plan -------------------------------------------------------------------------------------------------------
 
+def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
+    """When `uv cache prune` is blocked by a long-running uv/uvx process, clean unused `archive-v0` entries idle for
+    CLEAN_UV_ARCHIVE_IDLE_HOURS (3 days) and held by no process."""
+    candidates = list(uv_entry.get("paths") or ())
+    if not candidates:
+        env_dir = os.environ.get("UV_CACHE_DIR")
+        fallback = os.path.expanduser(env_dir) if env_dir else clean_home(".cache", "uv")
+        if os.path.isdir(fallback) and not os.path.islink(fallback):
+            candidates = [fallback]
+    found, seen_roots = [], set()
+    for base in candidates:
+        if not os.path.isdir(base) or os.path.islink(base):
+            continue
+        archive = os.path.join(base, "archive-v0")
+        if not os.path.isdir(archive) or os.path.islink(archive):
+            continue
+        try:
+            archive = reap_canon(archive)
+            if archive in seen_roots:
+                continue
+            seen_roots.add(archive)
+            if os.lstat(archive).st_uid != os.getuid():
+                continue
+        except OSError as error:
+            errors.append({"clean": "uv", "path": clean_tilde(archive), "error": clean_os_refusal(error)})
+            continue
+        for child in sorted(clean_scan(archive, "uv", errors), key=lambda c: c.name):
+            if child.name.startswith(".") or reap_protected(child.name) or not clean_directory(child, "uv", errors):
+                continue
+            found.append({"name": "uv", "kind": "debris", "path": child.path, "root": archive, "paths": [child.path],
+                          "tier": "safe", "idleHours": CLEAN_UV_ARCHIVE_IDLE_HOURS, "uvArchive": True})
+    if not found:
+        return []
+    table = reap_process_table()
+    for entry in found:
+        try:
+            clean_extra_gates(entry, table)
+        except (ReapRefused, OSError) as error:
+            entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
+    return found
+
+
 def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, hours: int = 48, rung: dict | None = None) -> list[dict]:
     """The candidates of one rung (`rung`: a clean_profile; none means the routine rules with `days` and `hours`)."""
     names = clean_running()
@@ -3313,6 +3407,9 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                     "keep": clean_os_refusal(error)}
     with ThreadPoolExecutor(max_workers=8) as pool:  # each probe runs the tool once (`uv cache dir` ...)
         entries = list(pool.map(tool_entry, [spec for spec in CLEAN_TOOLS if spec["name"] in only]))
+    for uv_entry in [e for e in entries if e["name"] == "uv" and e["kind"] == "tool-cache"
+                     and str(e.get("keep") or "").startswith("in-use:")]:
+        entries.extend(clean_uv_archive_entries(uv_entry, errors))
     for spec in CLEAN_FOLDERS:
         if spec["name"] not in only:
             continue
@@ -3836,7 +3933,7 @@ def clean_inventory() -> list[dict]:
 def clean_shown(entry: dict) -> dict:
     out = {k: v for k, v in entry.items()
            if k not in ("spec", "git", "gitdir", "paths", "sizePaths", "root", "repo", "templates", "listCommand",
-                        "files", "tempRoot", "allowGit", "regenChild")}
+                        "files", "tempRoot", "allowGit", "regenChild", "uvArchive", "companion")}
     for key in ("path",):
         if out.get(key):
             out[key] = clean_tilde(out[key])

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.7 (2026-12-05)
+
+- **Clean idle `$TMPDIR/tmp*/coord` copies after 2 days.** In `agent-leftovers`, per-user temp directories named `tmp*` holding a real `coord/` subfolder now age out after 48 hours (down from the 72-hour generic per-user temp window) once nothing in the tree has changed and no process holds an open handle.
+- **New clean target `chrome-headless` (macOS).** Removes orphaned headless Chrome `scoped_dir*` profile and cache folders under `~/Library/Caches/Google/Chrome-headless` and `~/Library/Application Support/Google/Chrome-headless` once they (and any sibling copy in the other root) have been idle for 48 hours and have no open handles.
+- **Reclaim idle `uv` `archive-v0` entries when `uv cache prune` is blocked.** When a long-running `uv` or `uvx` process keeps the `uv` tool cleaner from running (`in-use:uv` / `in-use:uvx`), TrimReaper now sweeps direct subdirectories under `<uv-cache>/archive-v0` that have been idle for 72 hours (3 days) and are not referenced or held open by any running process.
+
 ## 0.28.6 (2026-12-05)
 
 - **A background `git fetch` no longer makes a repository look busy to offload.** Inside `.git`, offload's quiet check now ignores what a fetch rewrites without anyone working in the repository (folder entries, `FETCH_HEAD`, `objects/`, remote-tracking refs and their logs). A commit, checkout or stage still counts, because it rewrites `index`, `HEAD` or `refs/heads`. Before this, a daily fetch of every repository kept all of `~/dev` inside the 14-day quiet window and nothing there was ever offloaded.

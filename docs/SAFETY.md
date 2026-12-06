@@ -443,7 +443,12 @@ receipts, a last look with fresh probes) and keep a folder at the first proof th
   unchanged. Links are never followed or removed. A process using anything in the release folder keeps all of it.
 - **`temp-build-caches`.** Fixed names only, in the two temp folders, owned by this user, an hour unchanged, unused.
 - **Package caches.** Run by their own tools, only while the tool is not running, and only above a size: `uv cache clean`
-  from 2 GB (below it the routine `uv cache prune`), npm from 256 MB, cargo-xwin's folder from 512 MB.
+  from 2 GB (below it the routine `uv cache prune`), npm from 256 MB, cargo-xwin's folder from 512 MB. When a long-running
+  `uv` or `uvx` process blocks `uv cache prune`, only direct `<uv-cache>/archive-v0` folders that are user-owned, at least
+  72 hours unchanged, carry no protected leaves, and are unused by any process are removed through the guarded removal.
+- **Headless Chrome profiles (`chrome-headless`, macOS).** Only `scoped_dir*` folders directly under
+  `~/Library/Caches/Google/Chrome-headless` and `~/Library/Application Support/Google/Chrome-headless`, user-owned, at least
+  48 hours unchanged (along with any sibling copy in the other root), with no open handles or active process references.
 - **VM disk.** Reported, never touched by a pass. `--trim-vm` runs the guided steps only for a Colima VM that Colima
   reports `Stopped` and whose host agent is not running, starts it, prunes, trims and stops it again even when a step
   fails, and records the exit codes and the disk file's size before and after in a receipt. `docker volume prune -a`
