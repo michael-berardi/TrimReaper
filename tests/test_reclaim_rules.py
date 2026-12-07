@@ -166,6 +166,110 @@ class CliReleases(Reclaim):
         self.assertEqual(self.run_clean("cli-releases")["summary"]["done"], 1)
         self.assertFalse((root / "1.9.0").exists())
 
+    def test_a_tool_that_prunes_its_own_releases_keeps_every_version(self):
+        names = [f"1.0.{n}" for n in range(8)]
+        root = self.releases(names)
+        self.put(root / "1.0.2", ".retired-at", b"1767225600000\n")
+        self.put(root / "1.0.3", ".ran-at", b"1767225600000\n")
+        planned = self.run_clean("cli-releases", dry=True)
+        self.assertEqual(planned["byRule"]["cli-releases"]["candidates"], 0, planned["items"])
+        reasons = {i["version"]: i.get("keep") for i in planned["items"]}
+        self.assertEqual(reasons, {name: "self-managed:.retired-at" for name in names}, planned["items"])
+        out = self.run_clean("cli-releases")
+        self.assertEqual(out["summary"]["done"], 0, out)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), sorted(names))
+
+    def test_a_marker_written_after_the_plan_refuses_the_removal(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        entry = {"name": "cli-releases", "tool": "acme-cli", "path": str(root / "1.0.0"), "root": str(root),
+                 "version": "1.0.0", "keepNewest": 3}
+        clean.clean_cli_release_gates(entry, None)   # no marker yet: the gate looks at the release itself
+        self.put(root / "1.0.5", ".ran-at", b"1767225600000\n")
+        with self.assertRaises(clean.ReapRefused) as caught:
+            clean.clean_cli_release_gates(entry, None)
+        self.assertEqual(str(caught.exception), "self-managed:.ran-at")
+        self.assertTrue((root / "1.0.0").exists())
+
+    def test_a_marker_written_between_plan_and_removal_keeps_every_version(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        plan = clean.clean_plan
+        def plan_then_mark(*args, **kwargs):
+            entries = plan(*args, **kwargs)
+            self.assertEqual(len([e for e in entries if e["name"] == "cli-releases" and "keep" not in e]), 3, entries)
+            self.put(root / "1.0.5", ".ran-at", b"1767225600000\n")   # the tool starts pruning its own releases now
+            return entries
+        with mock.patch.object(clean, "clean_plan", side_effect=plan_then_mark):
+            out = self.run_clean("cli-releases")
+        self.assertEqual(out["summary"]["done"], 0, out)
+        self.assertEqual({i["version"]: i.get("keep") for i in out["items"]},
+                         {name: "self-managed:.ran-at" for name in names[:3]}, out["items"])
+        self.assertEqual(sorted(p.name for p in root.iterdir()), names)
+
+    def test_a_marker_written_while_holders_are_probed_refuses_the_removal(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        entry = {"name": "cli-releases", "tool": "acme-cli", "path": str(root / "1.0.0"), "root": str(root),
+                 "version": "1.0.0", "keepNewest": 3}
+        for late in (root / "1.0.1", root / "1.0.6"):   # a marker in a listed release, then in a release unpacked meanwhile
+            with self.subTest(late=late.name):
+                def probe(*args, late=late):
+                    time.sleep(0.01)
+                    self.put(late, ".ran-at", b"1767225600000\n")
+                with mock.patch.object(clean, "reap_holders", side_effect=probe):
+                    with self.assertRaises(clean.ReapRefused) as caught:
+                        clean.clean_cli_release_gates(entry, None)
+                self.assertEqual(str(caught.exception), "self-managed:.ran-at")
+                (late / ".ran-at").unlink()
+        self.assertTrue((root / "1.0.0").exists())
+
+    def test_an_unreadable_release_never_breaks_a_self_managed_root(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        self.put(root / "1.0.3", ".ran-at", b"1767225600000\n")
+        (root / "1.0.1").chmod(0)
+        self.addCleanup((root / "1.0.1").chmod, 0o755)
+        for dry in (True, False):
+            out = self.run_clean("cli-releases", dry=dry)
+            self.assertEqual([e for e in out.get("errors") or [] if e.get("clean") == "cli-releases"], [], out)
+            self.assertEqual({i["version"]: i.get("keep") for i in out["items"]}, {n: "self-managed:.ran-at" for n in names}, out["items"])
+            self.assertEqual(out["summary"]["done"], 0, out)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), names)
+
+    def test_a_release_whose_markers_cannot_be_read_keeps_every_version(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        (root / "1.0.1").chmod(0)   # its markers cannot be looked up: whether the tool prunes itself is unproved
+        self.addCleanup((root / "1.0.1").chmod, 0o755)
+        out = self.run_clean("cli-releases")
+        self.assertEqual(out["summary"]["done"], 0, out)
+        self.assertEqual({i["version"]: i.get("keep") for i in out["items"]},
+                         {n: "self-managed-unproved:unreadable:~/.local/share/acme-cli/releases/1.0.1" for n in names}, out["items"])
+        self.assertEqual(sorted(p.name for p in root.iterdir()), names)
+
+    def test_the_marker_search_is_bounded(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        self.put(root / "1.0.4", ".retired-at", b"1767225600000\n")
+        with mock.patch("os.scandir", side_effect=AssertionError("the marker search lists nothing")), \
+                mock.patch("os.lstat", wraps=os.lstat) as lstat:
+            self.assertEqual(clean.clean_release_self_managed(str(root), ["1.0.5", "1.0.4", "1.0.3"]), "self-managed:.retired-at")
+        self.assertEqual(lstat.call_count, 3)   # 1.0.5 (both markers), then 1.0.4's .retired-at, which nothing outranks
+        with mock.patch.object(clean, "CLEAN_RELEASES_MARKER_VERSIONS", 4):
+            planned = self.run_clean("cli-releases", dry=True)
+        self.assertEqual({i.get("keep") for i in planned["items"]}, {"self-managed-unproved:more-than-4-versions"}, planned["items"])
+
+    def test_a_releases_root_without_markers_is_reclaimed_as_before(self):
+        names = [f"1.0.{n}" for n in range(6)]
+        root = self.releases(names)
+        self.put(root / "tmp-unpack", ".ran-at", b"")   # a marker outside a version folder means nothing
+        planned = self.run_clean("cli-releases", dry=True)
+        self.assertEqual(planned["byRule"]["cli-releases"]["candidates"], 3, planned["items"])
+        self.assertFalse([i for i in planned["items"] if i.get("keep")], planned["items"])
+        self.assertEqual(self.run_clean("cli-releases")["summary"]["done"], 3)
+        self.assertEqual(sorted(p.name for p in root.iterdir()), ["1.0.3", "1.0.4", "1.0.5", "tmp-unpack"])
+
     def test_semver_order(self):
         names = ["1.10.0", "1.9.9", "1.10.0-rc.2", "1.10.0-rc.10", "v1.2.3", "2.0.0-beta"]
         self.assertEqual(sorted(names, key=clean.clean_semver, reverse=True), ["2.0.0-beta", "1.10.0", "1.10.0-rc.10", "1.10.0-rc.2", "1.9.9", "v1.2.3"])

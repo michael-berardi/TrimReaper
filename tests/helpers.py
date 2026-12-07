@@ -18,6 +18,12 @@ from trimreaper import clean, cli, core
 GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t",
            "GIT_COMMITTER_EMAIL": "t@example.com", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
 DAY = 86400
+# Every environment variable the source reads as a place on disk. A throwaway home clears them all: inherited from the shell that
+# runs the suite, `XDG_DATA_HOME` alone points the `cli-releases` rule at this machine's real `<data home>/<tool>/releases/`, and
+# its removals would leave their receipts in the throwaway home. test_isolation.py fails when the source reads one not listed here.
+LOCATION_VARIABLES = ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CARGO_HOME", "CODEX_HOME", "COLIMA_HOME",
+                      "UV_CACHE_DIR", "HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS", "PLAYWRIGHT_BROWSERS_PATH", "XWIN_CACHE_DIR",
+                      "DOCKER_HOST", "TRIMREAPER_UPDATE_CACHE")
 
 
 class Home(unittest.TestCase):
@@ -39,6 +45,8 @@ class Home(unittest.TestCase):
                                            "HOME": str(self.home), **GIT_ENV})
         env.start()
         self.addCleanup(env.stop)
+        for name in LOCATION_VARIABLES:   # the patch restores them when the test ends
+            os.environ.pop(name, None)
         # The clean pass never reaches this machine's tools, caches or disk level from a test: none by default, fakes per test.
         for patch in (mock.patch.object(clean, "CLEAN_TOOLS", ()), mock.patch.object(clean, "CLEAN_FOLDERS", ()),
                       # nor this machine's shared and per-user temp/cache folders (a tick scanned the real /var/folders and failed on macOS-owned EPERM folders)

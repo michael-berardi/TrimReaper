@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.28.8 (2026-12-07)
+
+- **A tool that manages its own releases is never pruned by `cli-releases`.** Some self-updating tools decide themselves when an old release may go: they write `.retired-at` (when a release stopped being pinned) and `.ran-at` (when a session first ran a release) into the version folder, because long-lived sessions keep loading their start-time release by path, which no process table, link or settings file can prove. When any version folder under `<tool>/releases/` holds one of those markers, every version there is kept with reason `self-managed:<marker>` in the plan (`clean --dry-run` lists each one), and the last look before each removal reads the markers again, before and after the holder probe, so a marker written after the plan refuses the removal the same way. The search lists nothing of its own: it looks up the two markers in each version folder the plan already found (at most 512, stopping at the first `.retired-at`). A version folder whose markers cannot be looked up, or a releases folder with more versions than that, keeps every version with reason `self-managed-unproved:...` instead of being guessed at. A releases folder without markers is reclaimed exactly as before.
+- **Tests never reach this machine's data, cache or tool folders through inherited environment variables.** The test fixture's throwaway home now also clears `XDG_DATA_HOME`, `XDG_CACHE_HOME` and the other location variables the clean pass reads, so a suite run from a shell that sets them can no longer plan `cli-releases` (or another rule) over the real data home; a guard test fails when the source reads a new location variable the fixture does not clear.
+
 ## 0.28.7 (2026-12-05)
 
 - **Clean idle `$TMPDIR/tmp*/coord` copies after 2 days.** In `agent-leftovers`, per-user temp directories named `tmp*` holding a real `coord/` subfolder now age out after 48 hours (down from the 72-hour generic per-user temp window) once nothing in the tree has changed and no process holds an open handle.

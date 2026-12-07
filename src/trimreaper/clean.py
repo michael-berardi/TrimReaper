@@ -2239,6 +2239,8 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
 CLEAN_RECLAIM_NAMES = ("cli-releases", "coordinator-outputs", "release-scratch", "temp-build-caches", "overflow-retention")
 CLEAN_SEMVER = re.compile(r"v?(\d{1,9})\.(\d{1,9})\.(\d{1,9})(?:-([0-9A-Za-z.-]{1,64}))?(?:\+[0-9A-Za-z.-]{1,64})?")
 CLEAN_RELEASES_QUIET_HOURS = 1        # a release installed less than this long ago may still be unpacking
+CLEAN_RELEASES_SELF_MANAGED = (".retired-at", ".ran-at")   # markers a tool writes when it prunes its own releases (first wins the reason)
+CLEAN_RELEASES_MARKER_VERSIONS = 512  # version folders one marker search may look into; more proves nothing and every version stays
 CLEAN_REF_FILE_BYTES = 1 << 20        # a settings file or wrapper larger than this is not read (and names nothing)
 CLEAN_REF_CELLAR = 60000               # separate allowance for the Homebrew Cellar's tops: a big Cellar must not starve the proof of the tool's own places
 CLEAN_REF_FILES = 5000                # files and links one tool's reference search may look at; more proves nothing
@@ -2312,6 +2314,32 @@ def clean_release_versions(releases: str) -> list[tuple[tuple, str]]:
             if key is not None and entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
                 found.append((key, entry.name))
     return sorted(found, reverse=True)
+
+
+def clean_release_self_managed(releases: str, versions: list[str]) -> str | None:
+    """`self-managed:<marker>` when the tool prunes its own releases, `self-managed-unproved:<why>` when that cannot be told, else
+    None; either reason keeps every version. A tool that writes `.retired-at` (a release stopped being pinned) or `.ran-at` (a
+    session first ran it) into a version folder decides itself when an old release may go: its sessions load a release by path,
+    so no process table, link or settings file proves which one is still in use. Bounded: no listing of its own, at most
+    CLEAN_RELEASES_MARKER_VERSIONS version folders and one lstat per marker each; a folder whose marker cannot be looked up
+    (no search permission) proves nothing."""
+    if len(versions) > CLEAN_RELEASES_MARKER_VERSIONS:
+        return f"self-managed-unproved:more-than-{CLEAN_RELEASES_MARKER_VERSIONS}-versions"
+    found, unproved = set(), None
+    for version in versions:
+        for marker in CLEAN_RELEASES_SELF_MANAGED:
+            try:
+                os.lstat(os.path.join(releases, version, marker))
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                unproved = unproved or "self-managed-unproved:unreadable:" + clean_tilde(os.path.join(releases, version))[:120]
+                continue
+            found.add(marker)
+            if marker == CLEAN_RELEASES_SELF_MANAGED[0]:   # nothing outranks it: stop looking
+                return "self-managed:" + marker
+    marker = next((m for m in CLEAN_RELEASES_SELF_MANAGED if m in found), None)
+    return "self-managed:" + marker if marker else unproved
 
 
 def clean_release_refs(tool: str, releases: str, versions: list[str]) -> dict:
@@ -2391,18 +2419,25 @@ def clean_release_refs(tool: str, releases: str, versions: list[str]) -> dict:
 
 
 def clean_cli_release_gates(entry: dict, table: dict | None) -> None:
-    """Fresh at removal: still past the newest `keep`, referenced by nothing, an hour old, held by no process."""
+    """Fresh at removal: still past the newest `keep`, the tool still does not prune its own releases, referenced by nothing, an
+    hour old, held by no process. The last look reads the markers before and again after every other proof, so a marker written
+    after the plan, or while the holders were probed, keeps every version."""
     path, root, version = entry["path"], entry["root"], entry["version"]
     if os.path.islink(path) or reap_canon(path) != path or os.path.dirname(path) != root:
         raise ReapRefused("outside-root")
     keep = entry["keepNewest"]
     if not keep:
         raise ReapRefused("off:cliReleasesKeep=0")
-    if table is None:   # the plan ranked and searched once per tool; the last look does both again
-        versions = clean_release_versions(root)
-        if version in [name for _, name in versions[:keep]] or version not in [name for _, name in versions]:
+    names, listed = None, None
+    if table is None:   # the plan ranked, looked for markers and searched once per tool; the last look does all three again
+        listed = os.stat(root).st_mtime_ns
+        names = [name for _, name in clean_release_versions(root)]
+        if version in names[:keep] or version not in names:
             raise ReapRefused(f"newest-{keep}")
-        refs = clean_release_refs(entry["tool"], root, [name for _, name in versions])
+        self_managed = clean_release_self_managed(root, names)
+        if self_managed:
+            raise ReapRefused(self_managed)
+        refs = clean_release_refs(entry["tool"], root, names)
         if version in refs:
             raise ReapRefused("referenced-by:" + refs[version])
     info = os.lstat(path)
@@ -2412,16 +2447,29 @@ def clean_cli_release_gates(entry: dict, table: dict | None) -> None:
         raise ReapRefused(f"recent:less-than-{CLEAN_RELEASES_QUIET_HOURS}h")
     clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
     reap_holders(path, path, table)
+    if names is not None:   # a release added meanwhile changes the folder: list again, then look for markers once more
+        if os.stat(root).st_mtime_ns != listed:
+            names = [name for _, name in clean_release_versions(root)]
+        self_managed = clean_release_self_managed(root, names)
+        if self_managed:
+            raise ReapRefused(self_managed)
 
 
 def clean_cli_release_entries(errors: list, keep: int, add) -> None:
     for tool, releases in clean_release_homes(errors):
+        if not keep:
+            continue
         try:
             versions = clean_release_versions(releases)
         except OSError as error:
             errors.append({"clean": "cli-releases", "path": clean_tilde(releases), "error": clean_os_refusal(error)})
             continue
-        if not keep or len(versions) <= keep:
+        self_managed = clean_release_self_managed(releases, [name for _, name in versions])
+        if self_managed:   # the tool prunes its own releases (or that cannot be told): every version stays, and the plan says so
+            for _, name in versions:
+                add("cli-releases", os.path.join(releases, name), releases, tool=tool, version=name, keepNewest=keep, keep=self_managed)
+            continue
+        if len(versions) <= keep:
             continue
         try:
             refs, unproved = clean_release_refs(tool, releases, [name for _, name in versions]), None
