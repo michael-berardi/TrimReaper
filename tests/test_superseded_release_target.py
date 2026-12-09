@@ -122,6 +122,48 @@ class SupersededReleaseTarget(Home):
         self.assertFalse(target.exists(), "a target holding only a superseded release is reclaimable")
         self.assertEqual(out["deleted"], 1, out)
 
+    def test_a_helper_archive_staged_into_the_superseded_bundle_does_not_keep_the_target(self):
+        # UltraTerm's build stages release/steak-dsh/steak-dsh.tar.gz and copies it into the app's Resources. The staging
+        # copy names no product, so before 0.28.9 it kept every finished UltraTerm clone's target for good.
+        self.configure(self.installed, self.rollback)
+        repo = self.clone("app-j0011")
+        target = self.target_with(repo, "3.7.0")
+        self.put(repo, "target/release/steak-dsh/steak-dsh.tar.gz", b"helper-archive")
+        self.put(repo, "target/release/bundle/macos/UltraTerm.app/Contents/Resources/steak-dsh/steak-dsh.tar.gz",
+                 b"helper-archive")
+        self.add_job("J-0011", repo, finished_ago=3600)
+
+        self.assertTrue(core.reap_target_release_superseded(str(target)))
+        out = self.cli("reap", "--job", "J-0011")
+        self.assertFalse(target.exists())
+        self.assertEqual(out["deleted"], 1, out)
+
+    def test_a_helper_archive_that_differs_from_the_bundle_copy_keeps_the_target(self):
+        self.configure(self.installed, self.rollback)
+        for index, (staged, inside) in enumerate(((b"newer-helper", b"helper-archive"), (b"helper-archive", None)), start=12):
+            with self.subTest(index=index):
+                repo = self.clone(f"app-j00{index}")
+                target = self.target_with(repo, "3.7.0")
+                self.put(repo, "target/release/steak-dsh/steak-dsh.tar.gz", staged)
+                if inside is not None:
+                    self.put(repo, "target/release/bundle/macos/UltraTerm.app/Contents/Resources/steak-dsh/steak-dsh.tar.gz",
+                             inside)
+                self.add_job(f"J-00{index}", repo, finished_ago=3600)
+                self.assertFalse(core.reap_target_release_superseded(str(target)))
+                self.assertKept(self.cli("reap", "--job", f"J-00{index}"))
+                self.assertTrue(target.exists())
+
+    def test_a_helper_copy_inside_the_installed_version_still_keeps_the_target(self):
+        self.configure(self.installed, self.rollback)
+        repo = self.clone("app-j0014")
+        target = self.target_with(repo, "3.8.4")
+        self.put(repo, "target/release/steak-dsh/steak-dsh.tar.gz", b"helper-archive")
+        self.put(repo, "target/release/bundle/macos/UltraTerm.app/Contents/Resources/steak-dsh/steak-dsh.tar.gz",
+                 b"helper-archive")
+        self.add_job("J-0014", repo, finished_ago=3600)
+        self.assertFalse(core.reap_target_release_superseded(str(target)))
+        self.assertKept(self.cli("reap", "--job", "J-0014"))
+
     def test_the_installed_version_the_rollback_and_a_newer_build_are_kept(self):
         self.configure(self.installed, self.rollback)
         for index, version in enumerate(("3.8.4", "3.8.3", "3.9.0"), start=2):

@@ -2290,6 +2290,59 @@ def reap_target_release_artifacts(path: str, product: str | None = None) -> tupl
     return artifacts, complete
 
 
+REAP_RELEASE_COPY_BYTES = 256 << 20  # the largest staging copy compared byte for byte
+
+
+def reap_release_copy_in_bundle(target: str, rel: str, bundles: list[str]) -> bool:
+    """True when the file at `rel` below the target is byte-identical (size and SHA-256) to a file of the same name inside
+    one of the target's own product bundles: a helper archive the build staged and then copied into the app (UltraTerm's
+    release/steak-dsh/steak-dsh.tar.gz sits again in UltraTerm.app/Contents/Resources/steak-dsh). Such a copy is part of
+    that bundle, so the bundle's version decides for it. Regular files this user owns only, symlinks never followed,
+    bounded size and walk; anything unreadable or different is False, which keeps the target."""
+    def digest(file_path: str) -> tuple[int, str] | None:
+        try:
+            fd = os.open(file_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            return None
+        try:
+            meta = os.fstat(fd)
+            if not stat.S_ISREG(meta.st_mode) or meta.st_uid != os.getuid() or meta.st_size > REAP_RELEASE_COPY_BYTES:
+                return None
+            sha = hashlib.sha256()
+            while True:
+                chunk = os.read(fd, 1 << 20)
+                if not chunk:
+                    break
+                sha.update(chunk)
+            return meta.st_size, sha.hexdigest()
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+    if not bundles or os.path.isabs(rel) or ".." in Path(rel).parts:
+        return False
+    name = os.path.basename(rel)
+    mine = None
+    for bundle in bundles:
+        if os.path.isabs(bundle) or ".." in Path(bundle).parts:
+            continue
+        root, seen = os.path.join(target, bundle), 0
+        if os.path.islink(root):
+            continue
+        for folder, dirs, files in os.walk(root, followlinks=False):
+            seen += len(dirs) + len(files)
+            if seen > REAP_RELEASE_SCAN_ENTRIES:
+                break
+            dirs[:] = [d for d in dirs if not reap_protected(d) and not reap_is_git(d)]
+            if name in files:
+                mine = mine or digest(os.path.join(target, rel))
+                if mine is None:
+                    return False
+                if digest(os.path.join(folder, name)) == mine:
+                    return True
+    return False
+
+
 def reap_target_release_superseded(path: str) -> bool:
     """True when the target holds release artifacts of the installed product and every one of them carries a version
     older than the installed one, and none of them is the installed version or the retained rollback. An unknown
@@ -2305,6 +2358,7 @@ def reap_target_release_superseded(path: str) -> bool:
     artifacts, complete = reap_target_release_artifacts(path, product)
     if not complete or not artifacts:
         return False
+    bundles = [a["path"] for a in artifacts if a.get("bundle") and not a.get("opaque")]
     for artifact in artifacts:
         if artifact.get("opaque"):
             return False  # a directory named like an artifact: nothing can be read from it
@@ -2312,6 +2366,8 @@ def reap_target_release_superseded(path: str) -> bool:
             if not artifact.get("identifier") or artifact["identifier"].strip() != identifier.strip():
                 return False  # a bundle of another product, or one that does not say which product it is
         elif not artifact.get("product"):
+            if artifact.get("version") is None and reap_release_copy_in_bundle(path, artifact["path"], bundles):
+                continue  # the staging copy of a file the (superseded) bundle itself carries: not a release of its own
             return False  # not the installed product's artifact: its name says nothing about the installed one
         version = reap_release_strict_version(artifact.get("version") or "")
         if version is None:
