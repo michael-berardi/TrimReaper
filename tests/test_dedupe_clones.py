@@ -440,6 +440,85 @@ class Hardening0291(Base):
             failed = clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": ["~/dev"]})
         self.assertIn("job states unreadable: db-locked", failed.get("skipped", ""))
 
+    def test_unreadable_dedupe_root_is_skipped_while_real_policy_error_raises(self):
+        home = self.tmp / "home"
+        dev = home / "dev"
+        cache_root = home / ".cache" / "jobs"
+        (cache_root / "J-0001").mkdir(parents=True)
+        dev.mkdir(parents=True)
+
+        @contextmanager
+        def fake_db():
+            yield object()
+
+        # Synthetic probe (PermissionError from clean_dedupe_roots): returns skipped instead of raising.
+        with unittest.mock.patch.object(clean, "db", fake_db), \
+                unittest.mock.patch.object(clean, "rows", return_value=[]), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                unittest.mock.patch.object(clean, "clean_dedupe_roots", side_effect=PermissionError(13, "Permission denied", str(cache_root))):
+            skipped = clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": [], "coordinatorRoots": []})
+        self.assertIn("dedupe roots unreadable:", skipped.get("skipped", ""), skipped)
+        self.assertEqual((skipped["files"], skipped["bytes"]), (0, 0))
+
+        # Real unreadable cache_root (chmod 0o000): skipped while unreadable, succeeds once readable again.
+        if os.geteuid() != 0:
+            os.chmod(cache_root, 0o000)
+            try:
+                with unittest.mock.patch.object(clean, "db", fake_db), \
+                        unittest.mock.patch.object(clean, "rows", return_value=[{"id": "J-0001", "status": "done"}]), \
+                        unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)), \
+                        unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                        unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                        unittest.mock.patch.object(clean, "clean_dedupe_dep_roots", return_value=[]):
+                    real_skipped = clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": [], "coordinatorRoots": []})
+            finally:
+                os.chmod(cache_root, 0o700)
+            self.assertIn("dedupe roots unreadable:", real_skipped.get("skipped", ""), real_skipped)
+
+            with unittest.mock.patch.object(clean, "db", fake_db), \
+                    unittest.mock.patch.object(clean, "rows", return_value=[{"id": "J-0001", "status": "done"}]), \
+                    unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)), \
+                    unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                    unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                    unittest.mock.patch.object(clean, "clean_dedupe_dep_roots", return_value=[]):
+                readable = clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": [], "coordinatorRoots": []})
+            self.assertNotIn("skipped", readable, readable)
+            self.assertEqual(readable["roots"], 1, readable)
+
+        # Outer caller clean_pass still completes and preserves the skipped dedupe receipt.
+        mem_conn = sqlite3.connect(":memory:")
+        mem_conn.row_factory = sqlite3.Row
+        mem_conn.executescript(host.SCHEMA)
+        self.addCleanup(mem_conn.close)
+
+        @contextmanager
+        def real_mem_db():
+            yield mem_conn
+
+        with unittest.mock.patch.object(clean, "db", real_mem_db), \
+                unittest.mock.patch.object(clean, "clean_disk", return_value={"usedBytes": 50, "freeBytes": 50, "usedPercent": 50.0}), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                unittest.mock.patch.object(clean, "clean_dedupe_roots", side_effect=PermissionError(13, "Permission denied", str(cache_root))):
+            passed = clean.clean_pass(True, only=[clean.CLEAN_DEDUPE_NAME], report=False, policy={"dedupeRoots": [], "coordinatorRoots": []})
+        self.assertIn("dedupe roots unreadable:", passed["dedupe"].get("skipped", ""), passed)
+
+        # Reverse direction: real policy errors (HostError) still raise out of clean_dedupe.
+        with unittest.mock.patch.object(clean, "load_policy", side_effect=host.HostError("invalid policy")):
+            with self.assertRaisesRegex(host.HostError, "invalid policy"):
+                clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, None)
+        with unittest.mock.patch.object(clean, "db", side_effect=host.HostError("bad config at db")):
+            with self.assertRaisesRegex(host.HostError, "bad config at db"):
+                clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": []})
+        with unittest.mock.patch.object(clean, "db", fake_db), \
+                unittest.mock.patch.object(clean, "rows", return_value=[]), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                unittest.mock.patch.object(clean, "reap_clone_bases", side_effect=host.HostError("bad cloneBases")):
+            with self.assertRaisesRegex(host.HostError, "bad cloneBases"):
+                clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": [], "coordinatorRoots": []})
+
 
 if __name__ == "__main__":
     unittest.main()

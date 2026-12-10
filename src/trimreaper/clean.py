@@ -4596,6 +4596,8 @@ def clean_dedupe_job_cache_roots(policy: dict | None, cache_root: str | None = N
             cache = reap_cache_root()
             if cache:
                 roots.add(reap_canon(os.path.expanduser(str(cache))))
+        except HostError:
+            raise
         except Exception:
             pass
     effective = policy if policy is not None else load_policy()
@@ -4610,23 +4612,30 @@ def clean_dedupe_job_cache_roots(policy: dict | None, cache_root: str | None = N
 def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict:
     """Clone byte-identical data files in job folders whose job is not running, and in agent scratch (dedupe.py). Removes nothing;
     the receipt says how many files and bytes were shared and how much the volume gained."""
+    effective_policy = policy if policy is not None else load_policy()
     try:
         with db() as conn:
             statuses = {r["id"]: r["status"] for r in rows(conn, "SELECT id, status FROM jobs")}
         cache = str(reap_cache_root())
+    except HostError:
+        raise
     except Exception as error:  # an unreadable job table plans nothing: a live job's folder is never guessed at
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"job states unreadable: {error}", "files": 0, "bytes": 0, "errors": []}
     try:
         scratch = str(reap_agent_scratch_root())
+    except HostError:
+        raise
     except Exception:
         scratch = None
-    effective_policy = policy if policy is not None else load_policy()
-    roots = clean_dedupe_roots(cache, scratch, statuses)
     extra_errors: list = []
-    job_cache_roots = clean_dedupe_job_cache_roots(effective_policy, cache)
-    roots += clean_dedupe_coord_roots(effective_policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
-    roots += clean_dedupe_policy_roots(effective_policy, extra_errors, job_cache_roots=job_cache_roots)
-    roots = clean_dedupe_unnested(roots, skip_roots=job_cache_roots)
+    try:
+        roots = clean_dedupe_roots(cache, scratch, statuses)
+        job_cache_roots = clean_dedupe_job_cache_roots(effective_policy, cache)
+        roots += clean_dedupe_coord_roots(effective_policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
+        roots += clean_dedupe_policy_roots(effective_policy, extra_errors, job_cache_roots=job_cache_roots)
+        roots = clean_dedupe_unnested(roots, skip_roots=job_cache_roots)
+    except OSError as error:  # an unreadable dedupe root defers dedupe without aborting the rest of clean_pass
+        return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"dedupe roots unreadable: {error}", "files": 0, "bytes": 0, "errors": extra_errors}
     before = clean_free()
     if dry_run:
         result = clean_dedupe_run(roots, True, skip_roots=job_cache_roots)

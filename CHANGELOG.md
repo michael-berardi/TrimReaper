@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.2 (2026-12-10)
+
+- **Restored `dedupe-clones` error handling for unreadable roots while preserving policy errors.**
+  - Narrowing the `job states unreadable` handler in `0.29.1` left dedupe root discovery (`clean_dedupe_roots`, `clean_dedupe_job_cache_roots`, `clean_dedupe_coord_roots`, `clean_dedupe_dep_roots`, `clean_dedupe_policy_roots`, `clean_dedupe_unnested`) outside any `OSError` handler, causing an unreadable cache/root folder (`PermissionError`/`OSError`) to raise out of `clean_dedupe` and abort `clean_pass`, `clean_auto`, `clean_steady_tick`, and `trimreaper clean`.
+  - `clean_dedupe` now catches `OSError` during root discovery and returns a `skipped` receipt (`dedupe roots unreadable: ...`), while loading policy first and re-raising `HostError` so genuine configuration/policy errors still raise instead of being swallowed.
+
 ## 0.29.1 (2026-12-10)
 
 - **Hardened `dedupe-clones` and policy `dedupeRoots` against open files, live job caches, protected files and malformed config.**
