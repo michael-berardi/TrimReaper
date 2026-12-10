@@ -282,7 +282,7 @@ def check_policy(policy: dict) -> None:
         raise HostError(f"policy concludedExpiry must be true or false, not {json.dumps(merged['concludedExpiry'])}")
     if not isinstance(merged["autoReap"], bool):
         raise HostError(f"policy autoReap must be true or false, not {json.dumps(merged['autoReap'])}")
-    if not isinstance(merged["compressLogsRoots"], list) or not all(isinstance(r, str) and r for r in merged["compressLogsRoots"]):
+    if not isinstance(merged["compressLogsRoots"], list) or not all(isinstance(r, str) and r and "\x00" not in r for r in merged["compressLogsRoots"]):
         raise HostError(f"policy compressLogsRoots must be a list of folder paths, not {json.dumps(merged['compressLogsRoots'])}")
     if merged["compressLogsMode"] not in ("apfs", "gzip"):
         raise HostError(f'policy compressLogsMode must be "apfs" or "gzip", not {json.dumps(merged["compressLogsMode"])}')
@@ -295,7 +295,7 @@ def check_policy(policy: dict) -> None:
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise HostError(f"policy cliReleasesKeep must be a whole number (0 = off), not {json.dumps(value)}")
     for key in ("coordinatorRoots", "releaseScratchRoots", "dedupeRoots"):
-        if not isinstance(merged[key], list) or not all(isinstance(r, str) and r.strip() for r in merged[key]):
+        if not isinstance(merged[key], list) or not all(isinstance(r, str) and r.strip() and "\x00" not in r for r in merged[key]):
             raise HostError(f"policy {key} must be a list of folder paths, not {json.dumps(merged[key])}")
     value = merged["coordinatorJobCommand"]
     if not isinstance(value, list) or not value or not all(isinstance(part, str) and part for part in value):

@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
 import unittest.mock
+from contextlib import contextmanager
 from pathlib import Path
 
-from trimreaper import clean
+from trimreaper import clean, host
 
 OLD = time.time() - 2 * 86400
 DATA = os.urandom(300 * 1024)
@@ -207,6 +209,236 @@ class DependencyTrees(Base):
         self.assertEqual((done["files"], done["errors"]), (1, []))
         self.assertEqual(clean.clean_dedupe_private_bytes(str(b)), 0)
         self.assertEqual((a.read_bytes(), b.read_bytes()), (data, data))
+
+
+class Hardening0291(Base):
+    """Regression tests pinning both directions for the 0.29.1 dedupeRoots hardening fixes."""
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS clones need macOS")
+    def test_open_file_is_left_alone_so_writes_survive_while_closed_twin_is_cloned(self):
+        a = write(self.tmp / "a" / "data.bin")
+        b = write(self.tmp / "b" / "data.bin")
+        c = write(self.tmp / "c" / "data.bin")
+        inode_b, inode_c = os.lstat(b).st_ino, os.lstat(c).st_ino
+        with open(b, "r+b") as handle:
+            done = clean.clean_dedupe_run([str(self.tmp)], dry_run=False, at=self.now)
+            self.assertEqual((done["files"], done.get("held"), done["errors"]), (1, 1, []))
+            self.assertEqual(os.lstat(b).st_ino, inode_b)  # open file kept its inode
+            self.assertNotEqual(os.lstat(c).st_ino, inode_c)  # closed twin became a clone
+            handle.seek(0)
+            handle.write(b"LIVE")
+            handle.flush()
+        self.assertTrue(b.read_bytes().startswith(b"LIVE"))  # write to the open handle was not lost
+        self.assertEqual((a.read_bytes(), c.read_bytes()), (DATA, DATA))
+        self.assertEqual(list(self.tmp.rglob("*" + clean.CLEAN_DEDUPE_TEMP)), [])
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS clones need macOS")
+    def test_open_sqlite_store_is_skipped_until_closed(self):
+        src_db = self.tmp / "a" / "store.db"
+        src_db.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(src_db))
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, body BLOB)")
+        conn.execute("INSERT INTO items (body) VALUES (?)", (b"z" * (300 * 1024),))
+        conn.commit()
+        conn.close()
+        raw = src_db.read_bytes()
+        a = write(src_db, raw)
+        b = write(self.tmp / "b" / "store.db", raw)
+        inode_b = os.lstat(b).st_ino
+
+        live = sqlite3.connect(str(b))
+        live.execute("SELECT count(*) FROM items").fetchall()  # ensures SQLite opens the file descriptor
+        try:
+            blocked = clean.clean_dedupe_run([str(self.tmp)], dry_run=False, at=self.now)
+            self.assertEqual((blocked["files"], blocked.get("held"), blocked["errors"]), (0, 1, []))
+            self.assertEqual(os.lstat(b).st_ino, inode_b)
+            live.execute("INSERT INTO items (body) VALUES (?)", (b"kept-write",))
+            live.commit()
+        finally:
+            live.close()
+
+        # Confirm the committed write survived on disk.
+        check = sqlite3.connect(str(b))
+        try:
+            self.assertEqual(check.execute("SELECT count(*) FROM items").fetchone()[0], 2)
+        finally:
+            check.close()
+
+        # Once closed and identical again, the clone swap succeeds.
+        b_closed = write(self.tmp / "c" / "store.db", raw)
+        inode_c = os.lstat(b_closed).st_ino
+        done = clean.clean_dedupe_run([str(a.parent), str(b_closed.parent)], dry_run=False, at=self.now)
+        self.assertEqual((done["files"], done.get("held", 0), done["errors"]), (1, 0, []))
+        self.assertNotEqual(os.lstat(b_closed).st_ino, inode_c)
+        self.assertEqual(clean.clean_dedupe_private_bytes(str(b_closed)), 0)
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS clones need macOS")
+    def test_open_handle_probe_failure_fails_closed(self):
+        write(self.tmp / "a" / "corpus.bin")
+        b = write(self.tmp / "b" / "corpus.bin")
+        inode_b = os.lstat(b).st_ino
+        with unittest.mock.patch.object(clean, "clean_compress_held", side_effect=clean.ReapRefused("probe-timeout:lsof")):
+            done = clean.clean_dedupe_run([str(self.tmp)], dry_run=False, at=self.now)
+        self.assertEqual((done["files"], done.get("held"), done["errors"]), (0, 1, []))
+        self.assertEqual(os.lstat(b).st_ino, inode_b)
+        self.assertEqual(list(self.tmp.rglob("*" + clean.CLEAN_DEDUPE_TEMP)), [])
+
+    def test_sqlite_with_wal_or_journal_sidecar_is_skipped_but_closed_sqlite_qualifies(self):
+        closed = write(self.tmp / "closed.db")
+        wal = write(self.tmp / "wal.db")
+        (self.tmp / "wal.db-wal").write_bytes(b"wal")
+        journal = write(self.tmp / "journal.sqlite3")
+        (self.tmp / "journal.sqlite3-journal").write_bytes(b"j")
+        self.assertIsNotNone(clean.clean_dedupe_candidate(str(closed), self.now))
+        self.assertIsNone(clean.clean_dedupe_candidate(str(wal), self.now))
+        self.assertIsNone(clean.clean_dedupe_candidate(str(journal), self.now))
+
+    def test_policy_dedupe_roots_refuse_job_cache_roots_descendants_ancestors_and_symlinks(self):
+        home = self.tmp / "home"
+        cache_root = home / ".cache" / "jobs"
+        coord_root = home / ".cache" / "ut-coordinator"
+        (cache_root / "J-0001").mkdir(parents=True)
+        (coord_root / "J-0002").mkdir(parents=True)
+        sibling = home / ".cache" / "datasets"
+        sibling.mkdir(parents=True)
+        dev = home / "dev"
+        dev.mkdir(parents=True)
+        link = dev / "coord-link"
+        link.symlink_to(coord_root)
+
+        errors: list = []
+        policy = {
+            "coordinatorRoots": ["~/.cache/ut-coordinator"],
+            "dedupeRoots": [
+                "~/.cache/jobs",
+                "~/.cache/jobs/J-0001",
+                "~/.cache/ut-coordinator",
+                "~/.cache/ut-coordinator/J-0002",
+                "~/.cache",
+                "~/dev/coord-link",
+                "~/.cache/datasets",
+                "~/dev",
+            ],
+        }
+        with unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root):
+            roots = clean.clean_dedupe_policy_roots(policy, errors)
+        self.assertEqual(roots, [str(sibling), str(dev)])
+        self.assertEqual(len(errors), 6, errors)
+        self.assertTrue(all(e["error"] == "root-refused:job-cache-root" for e in errors), errors)
+
+    def test_walk_and_unnested_skip_job_cache_roots_while_keeping_idle_job_folders(self):
+        cache_parent = self.tmp / "cache"
+        coord = cache_parent / "ut-coordinator"
+        live_file = write(coord / "J-0001" / "live.bin")
+        idle_file = write(coord / "J-0002" / "idle.bin")
+        other_file = write(cache_parent / "datasets" / "ok.bin")
+
+        # Walking parent with coord in skip_roots never enters coord/J-0001 or coord/J-0002.
+        walked_parent = [p for p, _ in clean.clean_dedupe_walk([str(cache_parent)], self.now, skip_roots=(str(coord),))]
+        self.assertEqual(walked_parent, [str(other_file)])
+
+        # Unnesting preserves an explicitly admitted idle job folder below a skipped job-cache root.
+        unnested = clean.clean_dedupe_unnested([str(cache_parent), str(coord / "J-0002")], skip_roots=(str(coord),))
+        self.assertEqual(unnested, [str(cache_parent), str(coord / "J-0002")])
+        walked_both = [p for p, _ in clean.clean_dedupe_walk(unnested, self.now, skip_roots=(str(coord),))]
+        self.assertEqual(sorted(walked_both), sorted([str(other_file), str(idle_file)]))
+        self.assertNotIn(str(live_file), walked_both)
+
+    def test_protected_file_names_and_git_files_are_skipped_while_normal_files_qualify(self):
+        folder = self.tmp / "proj"
+        protected_files = [
+            write(folder / ".env"),
+            write(folder / ".env.local"),
+            write(folder / ".dev.vars"),
+            write(folder / ".dev.vars.production"),
+            write(folder / ".wrangler"),
+            write(folder / ".vercel"),
+            write(folder / ".git"),
+        ]
+        normal_files = [
+            write(folder / "env.txt"),
+            write(folder / "data.bin"),
+            write(folder / ".corpus.bin"),
+        ]
+        for p in protected_files:
+            self.assertIsNone(clean.clean_dedupe_candidate(str(p), self.now), p.name)
+        for p in normal_files:
+            self.assertIsNotNone(clean.clean_dedupe_candidate(str(p), self.now), p.name)
+        found = sorted(p for p, _ in clean.clean_dedupe_walk([str(folder)], self.now))
+        self.assertEqual(found, sorted(str(p) for p in normal_files))
+
+    @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS clones need macOS")
+    def test_protected_files_are_never_cloned_while_sibling_data_files_are(self):
+        a_env = write(self.tmp / "a" / ".env.local")
+        b_env = write(self.tmp / "b" / ".env.local")
+        a_dat = write(self.tmp / "a" / "corpus.bin")
+        b_dat = write(self.tmp / "b" / "corpus.bin")
+        env_ino, dat_ino = os.lstat(b_env).st_ino, os.lstat(b_dat).st_ino
+        done = clean.clean_dedupe_run([str(self.tmp)], dry_run=False, at=self.now)
+        self.assertEqual((done["files"], done["errors"]), (1, []))
+        self.assertEqual(os.lstat(b_env).st_ino, env_ino)
+        self.assertNotEqual(os.lstat(b_dat).st_ino, dat_ino)
+        self.assertEqual((a_env.read_bytes(), a_dat.read_bytes()), (DATA, DATA))
+
+    def test_malformed_dedupe_roots_and_nul_bytes_are_rejected_without_raising(self):
+        home = self.tmp / "home"
+        dev = home / "dev"
+        dev.mkdir(parents=True)
+        with unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=home / ".cache" / "jobs"):
+            for bad in ("~/dev", 123, True, {"path": "~/dev"}):
+                errors: list = []
+                self.assertEqual(clean.clean_dedupe_policy_roots({"dedupeRoots": bad}, errors), [])
+                self.assertEqual(len(errors), 1, (bad, errors))
+                self.assertIn("list of folder paths", errors[0]["error"])
+
+            errors = []
+            roots = clean.clean_dedupe_policy_roots(
+                {"dedupeRoots": [123, None, True, "", "   ", "~/dev\x00bad", "~/dev"]},
+                errors,
+            )
+            self.assertEqual(roots, [str(dev)])
+            self.assertEqual(len(errors), 6, errors)
+            self.assertTrue(all(e["error"] == "root-refused:invalid-path" for e in errors), errors)
+
+        # check_policy rejects NUL bytes while accepting valid dedupeRoots.
+        host.check_policy({"dedupeRoots": ["~/dev"]})
+        with self.assertRaises(host.HostError):
+            host.check_policy({"dedupeRoots": ["~/dev\x00bad"]})
+
+    def test_clean_dedupe_surfaces_malformed_dedupe_roots_not_job_states_unreadable(self):
+        home = self.tmp / "home"
+        dev = home / "dev"
+        cache_root = home / ".cache" / "jobs"
+        (cache_root / "J-0001").mkdir(parents=True)
+        dev.mkdir(parents=True)
+
+        @contextmanager
+        def fake_db():
+            yield object()
+
+        with unittest.mock.patch.object(clean, "db", fake_db), \
+                unittest.mock.patch.object(clean, "rows", return_value=[{"id": "J-0001", "status": "running"}]), \
+                unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)), \
+                unittest.mock.patch.object(clean, "reap_cache_root", return_value=cache_root), \
+                unittest.mock.patch.object(clean, "reap_agent_scratch_root", return_value=home / ".cache" / "missing-scratch"), \
+                unittest.mock.patch.object(clean, "clean_dedupe_dep_roots", return_value=[]):
+            out = clean.clean_dedupe(
+                {clean.CLEAN_DEDUPE_NAME},
+                True,
+                {"dedupeRoots": [123, "~/dev\x00bad", str(cache_root), "~/dev"], "coordinatorRoots": []},
+            )
+        self.assertNotIn("skipped", out)
+        error_texts = [e["error"] for e in out["errors"]]
+        self.assertEqual(error_texts.count("root-refused:invalid-path"), 2, out)
+        self.assertEqual(error_texts.count("root-refused:job-cache-root"), 1, out)
+        self.assertEqual(out["roots"], 1, out)  # only ~/dev; running J-0001 and refused cache_root excluded
+
+        # Reverse direction: an actual unreadable job table still reports job states unreadable.
+        with unittest.mock.patch.object(clean, "db", side_effect=RuntimeError("db-locked")):
+            failed = clean.clean_dedupe({clean.CLEAN_DEDUPE_NAME}, True, {"dedupeRoots": ["~/dev"]})
+        self.assertIn("job states unreadable: db-locked", failed.get("skipped", ""))
 
 
 if __name__ == "__main__":

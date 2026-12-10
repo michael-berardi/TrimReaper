@@ -4360,6 +4360,12 @@ def clean_dedupe_clone(source: str, target: str) -> None:
 
 def clean_dedupe_candidate(path: str, at: float):
     """The file's lstat when it may be cloned over, else None."""
+    base = os.path.basename(path)
+    if reap_is_git(base) or reap_protected(base) or path.endswith(CLEAN_DEDUPE_TEMP):
+        return None
+    if path.lower().endswith(CLEAN_COMPRESS_DB_SUFFIXES) and any(
+            os.path.lexists(path + side) for side in CLEAN_COMPRESS_DB_SIDECARS):
+        return None  # a database with a live write-ahead log or journal is still in use
     try:
         info = os.lstat(path)
     except OSError:
@@ -4368,7 +4374,7 @@ def clean_dedupe_candidate(path: str, at: float):
     floor = CLEAN_DEDUPE_DEP_MIN_BYTES if deps else CLEAN_DEDUPE_MIN_BYTES
     quiet = CLEAN_DEDUPE_DEP_MIN_AGE_SECONDS if deps else CLEAN_DEDUPE_MIN_AGE_SECONDS
     if (not stat.S_ISREG(info.st_mode) or info.st_size < floor or info.st_nlink != 1 or info.st_mode & 0o111
-            or at - max(info.st_mtime, info.st_ctime) < quiet or path.endswith(CLEAN_DEDUPE_TEMP)):
+            or at - max(info.st_mtime, info.st_ctime) < quiet):
         return None
     try:
         with open(path, "rb") as handle:
@@ -4377,6 +4383,14 @@ def clean_dedupe_candidate(path: str, at: float):
     except OSError:
         return None
     return info
+
+
+def clean_dedupe_held(path: str) -> bool:
+    """True when any process holds `path` open, or when the open-handle probe cannot prove it closed (fail closed)."""
+    try:
+        return clean_compress_held(path)
+    except ReapRefused:
+        return True
 
 
 def clean_dedupe_private_bytes(path: str):
@@ -4398,24 +4412,38 @@ def clean_dedupe_private_bytes(path: str):
         return None
 
 
-def clean_dedupe_walk(roots: list, at: float):
-    """Candidate (path, lstat) pairs below the roots, same device as each root, never entering .git or a symlink."""
+def clean_dedupe_walk(roots: list, at: float, skip_roots=()):
+    """Candidate (path, lstat) pairs below the roots, same device as each root, never entering .git, protected names,
+    skipped job-cache roots, or a symlink."""
+    skip_list = tuple(reap_canon(r) for r in skip_roots if r)
+    skip_folded = frozenset(reap_fold(s) for s in skip_list)
     for root in roots:
         try:
             device = os.lstat(root).st_dev
         except OSError:
             continue
+        real_root = reap_canon(root)
+        if reap_fold(real_root) in skip_folded:
+            continue
+        root_skips = frozenset(reap_fold(s) for s in skip_list if reap_inside_folded(s, real_root))
         for folder, dirs, files in os.walk(root):
+            real_folder = reap_canon(folder) if root_skips else ""
             kept = []
             for name in dirs:
+                if reap_is_git(name) or reap_protected(name):
+                    continue
+                full_dir = os.path.join(folder, name)
                 try:
-                    info = os.lstat(os.path.join(folder, name))
+                    info = os.lstat(full_dir)
                 except OSError:
                     continue
-                if name != ".git" and not reap_protected(name) and stat.S_ISDIR(info.st_mode) and info.st_dev == device:
+                if stat.S_ISDIR(info.st_mode) and info.st_dev == device \
+                        and (not root_skips or reap_fold(os.path.join(real_folder, name)) not in root_skips):
                     kept.append(name)
             dirs[:] = kept
             for name in files:
+                if reap_is_git(name) or reap_protected(name):
+                    continue
                 full = os.path.join(folder, name)
                 info = clean_dedupe_candidate(full, at)
                 if info is not None and info.st_dev == device:
@@ -4493,17 +4521,18 @@ def clean_dedupe_dep_roots(errors: list) -> list:
     return found
 
 
-def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=None) -> dict:
+def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=None, held=None, skip_roots=()) -> dict:
     """Plan (dry run) or perform the clone-dedupe below `roots`. Each replacement is atomic: the original is untouched unless a
-    verified clone of its byte-identical twin is renamed over it."""
+    verified clone of its byte-identical twin is renamed over it while no process holds the target open."""
     clone = clone or clean_dedupe_clone
+    held = held or clean_dedupe_held
     result = {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "roots": len(roots), "files": 0, "bytes": 0, "errors": []}
     if os.uname().sysname != "Darwin":
         result["skipped"] = "APFS clones need macOS"
         return result
     at = time.time() if at is None else at
     by_size = {}
-    for path, info in clean_dedupe_walk(roots, at):
+    for path, info in clean_dedupe_walk(roots, at, skip_roots=skip_roots):
         by_size.setdefault(info.st_size, []).append((path, info))
     for size, group in by_size.items():
         if len(group) < 2:
@@ -4533,23 +4562,49 @@ def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=
                 try:
                     clone(source, temp)
                     current = os.lstat(target)
-                    unchanged = (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) == \
-                                (scanned.st_dev, scanned.st_ino, scanned.st_size, scanned.st_mtime_ns)
-                    if not unchanged or clean_dedupe_hash(target) != digest or clean_dedupe_hash(temp) != digest:
-                        os.unlink(temp)
+                    scanned_id = clean_compress_identity(scanned)
+                    if clean_compress_identity(current) != scanned_id \
+                            or clean_dedupe_hash(target) != digest or clean_dedupe_hash(temp) != digest:
                         continue  # changed since the scan: left exactly as it is
                     os.chmod(temp, stat.S_IMODE(current.st_mode))
-                    os.utime(temp, ns=(current.st_atime_ns, current.st_mtime_ns))
+                    os.utime(temp, ns=(current.st_atime_ns, current.st_mtime_ns), follow_symlinks=False)
+                    if held(target):
+                        result["held"] = result.get("held", 0) + 1
+                        continue  # an open handle would keep writing to the unlinked inode
+                    if clean_compress_identity(os.lstat(target)) != scanned_id:
+                        continue  # changed during the open-handle probe: left as it is
                     os.rename(temp, target)
                     result["files"] += 1
                     result["bytes"] += gain
                 except OSError as error:
                     result["errors"].append({"path": clean_tilde(target), "error": str(error)})
+                finally:
                     try:
                         os.unlink(temp)
                     except OSError:
                         pass
     return result
+
+
+def clean_dedupe_job_cache_roots(policy: dict | None, cache_root: str | None = None) -> tuple[str, ...]:
+    """Canonical paths of job-cache roots whose live job folders may only be entered via status-checked roots."""
+    roots = set()
+    if cache_root:
+        roots.add(reap_canon(os.path.expanduser(cache_root)))
+    else:
+        try:
+            cache = reap_cache_root()
+            if cache:
+                roots.add(reap_canon(os.path.expanduser(str(cache))))
+        except Exception:
+            pass
+    effective = policy if policy is not None else load_policy()
+    coord_roots = clean_reclaim_settings(effective).get("coordinatorRoots")
+    if isinstance(coord_roots, list):
+        for configured in coord_roots:
+            if isinstance(configured, str) and configured.strip() and "\x00" not in configured:
+                roots.add(reap_canon(clean_expand(configured)))
+    return tuple(sorted(roots))
 
 
 def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict:
@@ -4558,26 +4613,28 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
     try:
         with db() as conn:
             statuses = {r["id"]: r["status"] for r in rows(conn, "SELECT id, status FROM jobs")}
-        cache, scratch = str(reap_cache_root()), None
-        try:
-            scratch = str(reap_agent_scratch_root())
-        except Exception:
-            scratch = None
-        roots = clean_dedupe_roots(cache, scratch, statuses)
-        extra_errors: list = []
-        roots += clean_dedupe_coord_roots(policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
-        roots += clean_dedupe_policy_roots(policy, extra_errors)
-        roots = clean_dedupe_unnested(roots)
+        cache = str(reap_cache_root())
     except Exception as error:  # an unreadable job table plans nothing: a live job's folder is never guessed at
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"job states unreadable: {error}", "files": 0, "bytes": 0, "errors": []}
+    try:
+        scratch = str(reap_agent_scratch_root())
+    except Exception:
+        scratch = None
+    effective_policy = policy if policy is not None else load_policy()
+    roots = clean_dedupe_roots(cache, scratch, statuses)
+    extra_errors: list = []
+    job_cache_roots = clean_dedupe_job_cache_roots(effective_policy, cache)
+    roots += clean_dedupe_coord_roots(effective_policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
+    roots += clean_dedupe_policy_roots(effective_policy, extra_errors, job_cache_roots=job_cache_roots)
+    roots = clean_dedupe_unnested(roots, skip_roots=job_cache_roots)
     before = clean_free()
     if dry_run:
-        result = clean_dedupe_run(roots, True)
+        result = clean_dedupe_run(roots, True, skip_roots=job_cache_roots)
         result["errors"] = extra_errors + result["errors"]
         return result
     try:
         with reap_cleanup_owner("clean"):
-            result = clean_dedupe_run(roots, False)
+            result = clean_dedupe_run(roots, False, skip_roots=job_cache_roots)
     except ReapRefused as error:  # a busy or stopped owner defers dedupe; it never takes the whole pass down
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": str(error), "files": 0, "bytes": 0, "errors": []}
     after = clean_free()
@@ -4586,28 +4643,50 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
     return result
 
 
-def clean_dedupe_policy_roots(policy: dict | None, errors: list) -> list:
-    """The operator's extra dedupe folders (policy dedupeRoots): folders inside home, never home itself, `/`, `.git` or a protected
-    name. The walk keeps every rule of the target (no .git, protected names, executables, Mach-O, links or files changed in six hours)."""
-    configured = (policy if policy is not None else load_policy()).get("dedupeRoots") or []
+def clean_dedupe_policy_roots(policy: dict | None, errors: list, job_cache_roots=None) -> list:
+    """The operator's extra dedupe folders (policy dedupeRoots): folders inside home, never home itself, `/`, `.git`,
+    a protected name, or any job-cache root (nor a folder inside or containing one). The walk keeps every rule of the
+    target (no .git, protected names, executables, Mach-O, links, open files, or files changed in six hours)."""
+    effective = policy if policy is not None else load_policy()
+    raw = effective.get("dedupeRoots")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        errors.append({"clean": CLEAN_DEDUPE_NAME, "error": "dedupeRoots must be a list of folder paths"})
+        return []
     home = os.path.realpath(clean_home())
+    job_roots = clean_dedupe_job_cache_roots(effective) if job_cache_roots is None \
+        else tuple(reap_canon(r) for r in job_cache_roots if r)
     found = []
-    for root in configured:
+    for root in raw:
+        if not isinstance(root, str) or not root.strip() or "\x00" in root:
+            errors.append({"clean": CLEAN_DEDUPE_NAME, "error": "root-refused:invalid-path"})
+            continue
         path = os.path.realpath(clean_expand(root))
         parts = Path(path).parts
-        if path in (home, "/") or not path.startswith(home + os.sep) or any(reap_protected(p) or p == ".git" for p in parts):
+        if path in (home, "/") or not path.startswith(home + os.sep) or any(reap_protected(p) or reap_is_git(p) for p in parts):
             errors.append({"clean": CLEAN_DEDUPE_NAME, "path": clean_tilde(path), "error": "root-refused:must-be-a-folder-inside-home"})
+            continue
+        if any(reap_inside_folded(path, jr) or reap_inside_folded(jr, path) for jr in job_roots):
+            errors.append({"clean": CLEAN_DEDUPE_NAME, "path": clean_tilde(path), "error": "root-refused:job-cache-root"})
             continue
         if os.path.isdir(path) and not os.path.islink(path):
             found.append(path)
     return found
 
 
-def clean_dedupe_unnested(roots: list) -> list:
-    """Each root once, and none inside another (a file walked twice would be compared with itself)."""
+def clean_dedupe_unnested(roots: list, skip_roots=()) -> list:
+    """Each root once, and none inside another (a file walked twice would be compared with itself), except a root below a
+    skipped job-cache root stays independent of any ancestor above that skipped root."""
+    skips = tuple(reap_canon(r) for r in skip_roots if r)
     kept = []
     for root in sorted({reap_canon(r) for r in roots}):
-        if not any(root == k or root.startswith(k.rstrip(os.sep) + os.sep) for k in kept):
+        def covered_by(parent: str) -> bool:
+            if not (root == parent or root.startswith(parent.rstrip(os.sep) + os.sep)):
+                return False
+            return not any(root != s and reap_inside_folded(root, s) and s != parent and reap_inside_folded(s, parent)
+                           for s in skips)
+        if not any(covered_by(k) for k in kept):
             kept.append(root)
     return kept
 

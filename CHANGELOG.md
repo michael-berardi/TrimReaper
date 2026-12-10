@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.29.1 (2026-12-10)
+
+- **Hardened `dedupe-clones` and policy `dedupeRoots` against open files, live job caches, protected files and malformed config.**
+  - Before renaming an APFS clone over a target file, `dedupe-clones` now runs the same per-file open-handle probe as `compress-logs` (`lsof -n -P -Fp -- <target>`, failing closed on probe errors) and re-checks the target's identity right after the probe, so an idle open SQLite store or data file cannot lose writes on its existing descriptor. SQLite files (`.db`, `.sqlite`, `.sqlite3`) with `-wal`, `-shm` or `-journal` sidecars are also skipped as candidates.
+  - Policy `dedupeRoots` now refuses any configured job-cache root (`cacheRoot` or `coordinatorRoots`), any folder inside one, any ancestor containing one, or any symlink resolving to one (`root-refused:job-cache-root`), and the dedupe walk skips job-cache roots while keeping status-checked idle job folders independent.
+  - The dedupe walk and candidate filter now skip protected file names (`.env*`, `.dev.vars*`, `.wrangler`, `.vercel`) and `.git` files (such as linked-worktree `.git` pointers) in addition to protected folder names.
+  - `clean_dedupe_policy_roots` now type-checks `dedupeRoots` and every entry and rejects blank or NUL-byte paths with explicit errors (`root-refused:invalid-path` / `dedupeRoots must be a list of folder paths`), instead of raising `TypeError`/`ValueError` into the `job states unreadable` handler; `check_policy` also rejects NUL bytes in configured root lists.
+
 ## 0.29.0 (2026-12-09)
 
 - **`dedupe-clones` can walk the operator's own folders (`dedupeRoots`).** Before, it only looked at job folders, agent scratch and `node_modules`, so whole data copies between checkouts were never shared: on this machine `~/dev` held 8.7 GB of byte-identical corpora, media and seed files (the `mouseia*` sites copy each other's `public/` and `corpus/`). The new policy key `dedupeRoots` (default `[]`) adds folders inside home. Every rule of the target still applies: no `.git`, protected names, executables, Mach-O, links or files changed in the last six hours. Each swap is a verified, atomic APFS clone with the same bytes, mode and times.
