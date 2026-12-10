@@ -1373,6 +1373,15 @@ class CompressLogs(Home):
             fresh = clean.clean_compress({clean.CLEAN_COMPRESS_NAME}, True, self.ROOTS)  # real time: just written, not idle
         self.assertEqual(fresh.get("planned", 0), 0, fresh)
 
+    def test_a_closed_database_is_planned_but_one_with_a_wal_or_journal_is_not(self):
+        self.history("closed.db")
+        self.history("live.db")
+        self.history("live.db-wal", size=1000)
+        self.history("journaled.sqlite")
+        self.history("journaled.sqlite-journal", size=1000)
+        out = self.run_compress(True)
+        self.assertEqual(out["planned"], 1, out)
+
     def test_a_file_a_process_holds_is_left_alone_matched_by_inode(self):
         path = self.history("c.jsonl")
         alias = self.home / "alias"

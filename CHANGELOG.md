@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.29.0 (2026-12-09)
+
+- **`dedupe-clones` can walk the operator's own folders (`dedupeRoots`).** Before, it only looked at job folders, agent scratch and `node_modules`, so whole data copies between checkouts were never shared: on this machine `~/dev` held 8.7 GB of byte-identical corpora, media and seed files (the `mouseia*` sites copy each other's `public/` and `corpus/`). The new policy key `dedupeRoots` (default `[]`) adds folders inside home. Every rule of the target still applies: no `.git`, protected names, executables, Mach-O, links or files changed in the last six hours. Each swap is a verified, atomic APFS clone with the same bytes, mode and times.
+- **`compress-logs` also compresses closed SQLite stores.** Agent CLIs that keep one SQLite file per conversation (`~/.gemini/antigravity-cli/conversations/*.db`: 10.5 GB in 6,400 files here) compress about 2:1. `.db`, `.sqlite` and `.sqlite3` files under `compressLogsRoots` are now candidates when idle and when no `-wal`, `-shm` or `-journal` sits beside them. The per-file open-handle probe and the verified clone swap still run before each file is replaced.
+
 ## 0.28.9 (2026-12-09)
 
 - **A helper archive staged next to a superseded app bundle no longer keeps the whole Cargo target.** The superseded-release rule refused any target holding a release-shaped file that does not name the installed product. UltraTerm's build stages `release/steak-dsh/steak-dsh.tar.gz` and copies the same file into `UltraTerm.app/Contents/Resources`, so every finished UltraTerm clone's `target` was held as `retention-preserved:release-runtime-rollback` indefinitely (about 7.6 GB on this machine across six clones). Such a file now counts as part of the bundle when a file with the same name inside one of the target's own product bundles is byte-identical (size and SHA-256, regular files only, links never followed, 256 MiB cap). The bundle's version then decides. A different or missing in-bundle copy still keeps the target, and so does a copy inside the installed, rollback or newer bundle.

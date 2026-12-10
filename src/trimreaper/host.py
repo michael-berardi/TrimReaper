@@ -129,6 +129,9 @@ DEFAULT_POLICY = {
     "coordinatorJobCommand": ["ut-coordinator", "job-get"],
     "coordinatorJobListCommand": None,
     "releaseScratchRoots": ["~/.cache/agent-scratch"],
+    # dedupe-clones also walks these folders (inside home; .git, protected names, executables and files changed in six hours
+    # are never touched): checkouts that copy each other's data (corpora, media, seeds) share one copy on APFS. [] = off.
+    "dedupeRoots": [],
     "agentScratchIdleMaxEntries": 200000,
     "agentScratchIdleMaxBytes": 0,
     "agentScratchIdleMaxSeconds": 10,
@@ -291,7 +294,7 @@ def check_policy(policy: dict) -> None:
     value = merged["cliReleasesKeep"]
     if not isinstance(value, int) or isinstance(value, bool) or value < 0:
         raise HostError(f"policy cliReleasesKeep must be a whole number (0 = off), not {json.dumps(value)}")
-    for key in ("coordinatorRoots", "releaseScratchRoots"):
+    for key in ("coordinatorRoots", "releaseScratchRoots", "dedupeRoots"):
         if not isinstance(merged[key], list) or not all(isinstance(r, str) and r.strip() for r in merged[key]):
             raise HostError(f"policy {key} must be a list of folder paths, not {json.dumps(merged[key])}")
     value = merged["coordinatorJobCommand"]

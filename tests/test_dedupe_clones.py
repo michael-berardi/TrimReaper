@@ -61,6 +61,21 @@ class Rules(Base):
 
 @unittest.skipUnless(os.uname().sysname == "Darwin", "APFS clones need macOS")
 class Clone(Base):
+    def test_copies_between_checkouts_in_a_policy_root_become_clones_but_git_and_code_stay(self):
+        dev = self.tmp / "dev"
+        a = write(dev / "site-a" / "corpus" / "book.txt")
+        b = write(dev / "site-b" / "corpus" / "book.txt")
+        write(dev / "site-a" / ".git" / "objects" / "pack.bin")
+        git_copy = write(dev / "site-b" / ".git" / "objects" / "pack.bin")
+        tool = write(dev / "site-b" / "bin" / "tool", mode=0o755)
+        write(dev / "site-a" / "bin" / "tool", mode=0o755)
+        ids = {p: os.lstat(p).st_ino for p in (b, git_copy, tool)}
+        done = clean.clean_dedupe_run([str(dev)], dry_run=False, at=self.now)
+        self.assertEqual((done["files"], done["errors"]), (1, []))
+        self.assertNotEqual(os.lstat(b).st_ino, ids[b])
+        self.assertEqual((os.lstat(git_copy).st_ino, os.lstat(tool).st_ino), (ids[git_copy], ids[tool]))
+        self.assertEqual((a.read_bytes(), b.read_bytes()), (DATA, DATA))
+
     def test_duplicates_become_clones_with_identical_bytes_mode_and_times(self):
         a = write(self.tmp / "J-1" / "corpus.txt")
         b = write(self.tmp / "J-2" / "corpus.txt", mode=0o600, age=OLD - 3600)
@@ -145,6 +160,20 @@ class DependencyTrees(Base):
         with unittest.mock.patch.object(clean, "reap_clone_bases", return_value=[(base, None)]):
             found = sorted(clean.clean_dedupe_dep_roots([]))
         self.assertEqual(found, sorted([str(base / "a" / "node_modules"), str(base / ".seowt-b" / "site" / "node_modules")]))
+
+    def test_policy_dedupe_roots_take_only_folders_inside_home(self):
+        home = self.tmp / "home"
+        (home / "dev" / "site-a").mkdir(parents=True)
+        (home / "dev" / ".wrangler").mkdir(parents=True)
+        (home / "dev" / "repo" / ".git").mkdir(parents=True)
+        errors: list = []
+        policy = {"dedupeRoots": ["~/dev", "~", "/", str(self.tmp), "~/dev/.wrangler", "~/dev/repo/.git", "~/missing"]}
+        with unittest.mock.patch.object(clean, "clean_home", lambda *parts: os.path.join(str(home), *parts)):
+            roots = clean.clean_dedupe_policy_roots(policy, errors)
+        self.assertEqual(roots, [str(home / "dev")])
+        self.assertEqual(len(errors), 5, errors)  # home, /, outside home, a protected name and .git are refused by name
+        self.assertTrue(all(e["error"] == "root-refused:must-be-a-folder-inside-home" for e in errors))
+        self.assertEqual(clean.clean_dedupe_policy_roots({"dedupeRoots": []}, []), [])
 
     def test_walk_never_enters_protected_leaves(self):
         write(self.tmp / "nm" / ".wrangler" / "state.bin")

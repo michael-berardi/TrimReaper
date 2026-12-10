@@ -4566,6 +4566,7 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
         roots = clean_dedupe_roots(cache, scratch, statuses)
         extra_errors: list = []
         roots += clean_dedupe_coord_roots(policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
+        roots += clean_dedupe_policy_roots(policy, extra_errors)
         roots = clean_dedupe_unnested(roots)
     except Exception as error:  # an unreadable job table plans nothing: a live job's folder is never guessed at
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"job states unreadable: {error}", "files": 0, "bytes": 0, "errors": []}
@@ -4583,6 +4584,23 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
     result["errors"] = extra_errors + result["errors"]
     result["freedBytes"] = None if None in (before, after) else after - before
     return result
+
+
+def clean_dedupe_policy_roots(policy: dict | None, errors: list) -> list:
+    """The operator's extra dedupe folders (policy dedupeRoots): folders inside home, never home itself, `/`, `.git` or a protected
+    name. The walk keeps every rule of the target (no .git, protected names, executables, Mach-O, links or files changed in six hours)."""
+    configured = (policy if policy is not None else load_policy()).get("dedupeRoots") or []
+    home = os.path.realpath(clean_home())
+    found = []
+    for root in configured:
+        path = os.path.realpath(clean_expand(root))
+        parts = Path(path).parts
+        if path in (home, "/") or not path.startswith(home + os.sep) or any(reap_protected(p) or p == ".git" for p in parts):
+            errors.append({"clean": CLEAN_DEDUPE_NAME, "path": clean_tilde(path), "error": "root-refused:must-be-a-folder-inside-home"})
+            continue
+        if os.path.isdir(path) and not os.path.islink(path):
+            found.append(path)
+    return found
 
 
 def clean_dedupe_unnested(roots: list) -> list:
@@ -4608,6 +4626,10 @@ def clean_dedupe_unnested(roots: list) -> list:
 # spends at most CLEAN_COMPRESS_SECONDS; the rest waits for the next pass.
 CLEAN_COMPRESS_NAME = "compress-logs"
 CLEAN_COMPRESS_SUFFIXES = (".jsonl", ".json", ".log", ".md", ".txt")
+# Closed SQLite stores (some agent CLIs keep one per conversation) compress about 2:1. A database
+# is a candidate only when idle and with no -wal, -shm or -journal beside it; the per-file open-handle probe still runs before the swap.
+CLEAN_COMPRESS_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3")
+CLEAN_COMPRESS_DB_SIDECARS = ("-wal", "-shm", "-journal")
 CLEAN_COMPRESS_MIN_BYTES = 128 * 1024
 CLEAN_COMPRESS_BATCH = 25
 CLEAN_COMPRESS_SECONDS = 300
@@ -4661,9 +4683,12 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float):
                 if CLEAN_COMPRESS_TEMP in name:
                     clean_compress_stale_temp(os.path.join(folder, name))
                     continue
-                if not name.endswith(CLEAN_COMPRESS_SUFFIXES) or reap_protected(name):
+                if not name.endswith(CLEAN_COMPRESS_SUFFIXES + CLEAN_COMPRESS_DB_SUFFIXES) or reap_protected(name):
                     continue
                 full = os.path.join(folder, name)
+                if name.endswith(CLEAN_COMPRESS_DB_SUFFIXES) and any(
+                        os.path.lexists(full + side) for side in CLEAN_COMPRESS_DB_SIDECARS):
+                    continue  # a database with a live write-ahead log or journal is still in use
                 try:
                     info = os.lstat(full)
                 except OSError:
