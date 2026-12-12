@@ -50,6 +50,8 @@ Preview cleanup without registering jobs:
 trimreaper audit              # bounded top-down disk hog diagnostic (APFS purgeable, snapshots, VM disks, coverage)
 trimreaper clean --dry-run
 trimreaper clean --only npm,worktrees --dry-run
+trimreaper clean --only swift-module-caches --dry-run
+trimreaper clean --only project-dependencies --exact-path "$HOME/dev/example/node_modules" --dry-run
 trimreaper offload prune-dangling --dry-run
 ```
 

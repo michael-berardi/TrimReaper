@@ -189,7 +189,8 @@ CLEAN_FOLDERS = (
 CLEAN_WORKTREES = "worktrees"
 CLEAN_EXTRA_NAMES = ("rust-build-output", "project-dependencies", "agent-leftovers", "browser-clones", "chrome-headless", "playwright", "dev-tool-caches",
                      "darwin-user-caches", "finished-jobs", "dedupe-clones", "compress-logs", "tagged-caches", "cli-releases",
-                     "coordinator-outputs", "release-scratch", "temp-build-caches", "overflow-retention")
+                     "coordinator-outputs", "release-scratch", "temp-build-caches", "overflow-retention", "swift-module-caches")
+CLEAN_EXACT_RULES = ("project-dependencies", "rust-build-output", "temp-build-caches", "swift-module-caches")
 CLEAN_RUST_BUSY = ("cargo", "rustc", "rust-analyzer", "clippy", "clippy-driver", "cargo-clippy")
 CLEAN_NAMES = tuple(t["name"] for t in CLEAN_TOOLS) + tuple(f["name"] for f in CLEAN_FOLDERS) + (CLEAN_WORKTREES,) + CLEAN_EXTRA_NAMES
 
@@ -322,7 +323,14 @@ def clean_error_once(errors: list, item: dict) -> None:
 
 def clean_directory(entry, label: str, errors: list) -> bool:
     try:
-        return entry.is_dir(follow_symlinks=False)
+        if not entry.is_dir(follow_symlinks=False):
+            return False
+        if label in (CLEAN_WORKTREES, "project-dependencies", "rust-build-output", "tagged-caches", "coordinator-outputs"):
+            try:
+                return entry.stat(follow_symlinks=False).st_dev == clean_home_device()
+            except FileNotFoundError:
+                return False  # the enumerated directory vanished before its device probe
+        return True
     except OSError as error:
         clean_error_once(errors, {"clean": label, "path": clean_tilde(entry.path), "error": clean_os_refusal(error)})
         return False
@@ -404,6 +412,8 @@ def clean_main_repos(errors: list) -> list[str]:
     """Main checkouts: folders in the clone bases with a `.git` folder, and the repository of every worktree in an agent home."""
     found = set()
     for base, prefix in reap_clone_bases():
+        if not clean_local_root(base):
+            continue
         try:
             entries = list(os.scandir(base))
         except FileNotFoundError:
@@ -413,13 +423,15 @@ def clean_main_repos(errors: list) -> list[str]:
             continue
         for entry in entries:
             dot_git = os.path.join(entry.path, ".git")
-            if (not prefix or entry.name.startswith(prefix)) and clean_directory(entry, CLEAN_WORKTREES, errors) \
+            if not reap_protected(entry.name) and (not prefix or entry.name.startswith(prefix)) and clean_directory(entry, CLEAN_WORKTREES, errors) \
                     and os.path.isdir(dot_git) and not os.path.islink(dot_git):
                 found.add(reap_canon(entry.path))
     for top in clean_worktree_homes():
         stack = [(top, 0)]
         while stack:
             folder, depth = stack.pop()
+            if not clean_local_root(folder):
+                continue
             try:
                 entries = list(os.scandir(folder))
             except OSError:
@@ -439,7 +451,8 @@ def clean_main_repos(errors: list) -> list[str]:
                     found.add(reap_canon(os.path.dirname(common)))
                 continue
             if depth < 3:
-                stack.extend((e.path, depth + 1) for e in entries if clean_directory(e, CLEAN_WORKTREES, errors) and not reap_protected(e.name))
+                stack.extend((e.path, depth + 1) for e in entries if not reap_protected(e.name) and not clean_swift_parent(e.name)
+                             and clean_directory(e, CLEAN_WORKTREES, errors))
     return sorted(found)
 
 
@@ -1112,7 +1125,7 @@ def clean_detached_rust_targets(errors: list) -> list[tuple[str, str]]:
         stack = [(root, 0)]
         while stack:
             folder, depth = stack.pop()
-            if folder in seen:
+            if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
                 continue
             seen.add(folder)
             try:
@@ -1281,21 +1294,71 @@ def clean_repo_walk(errors: list, wanted: frozenset, label: str) -> list[tuple[s
     return found
 
 
+def clean_swift_parent(name: str) -> bool:
+    folded = reap_fold(name)
+    return folded == ".build" or folded.startswith(".build-")
+
+
+def clean_home_device() -> int:
+    device = clean_memo_get("home-device")
+    if device is None:
+        device = os.stat(reap_home()).st_dev
+        clean_memo_put("home-device", device)
+    return device
+
+
+def clean_local_root(path: str) -> bool:
+    """Use the home device, never the candidate's own mount, as the local discovery boundary."""
+    try:
+        info = os.lstat(path)
+        return stat.S_ISDIR(info.st_mode) and info.st_dev == clean_home_device()
+    except OSError:
+        return False
+
+
+def clean_output_boundary(entry: dict) -> None:
+    """Before producer locks and again at last look. Only the explicit Swift leaf rule can enter a build parent."""
+    name, path = entry["name"], entry["path"]
+    parts = Path(path).parts
+    if any(clean_swift_parent(p) for p in (parts[:-3] if name == "swift-module-caches" else parts)):
+        raise ReapRefused("swift-build-reserved")
+    if name not in CLEAN_REGEN_SCOPED and name not in ("tagged-caches", "coordinator-outputs"):
+        return
+    if os.stat(reap_home()).st_dev != clean_home_device():
+        raise ReapRefused("home-volume-changed")
+    root = entry.get("repo") or entry["root"]
+    if not reap_inside(path, root):
+        raise ReapRefused("outside-root")
+    if any(reap_protected(part) for part in Path(root).parts):
+        raise ReapRefused("protected-ancestor")
+    if reap_canon(root) != root:
+        raise ReapRefused("non-directory-ancestor")
+    current = Path(root)
+    if not clean_local_root(current):
+        raise ReapRefused("outside-home-volume")
+    for part in Path(path).relative_to(root).parts:
+        current /= part
+        if reap_protected(part) or not clean_local_root(current):
+            raise ReapRefused("outside-home-volume")
+
+
 def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tuple[str, str]]:
     # The usual code and build homes, never the whole home: a home-wide walk ran out of its entry budget on a real machine
     # (discovery-incomplete) and found nothing. Clone bases and worktree homes add the host's own layout.
     # (Temp-folder build roots are the agent-leftovers target's job: the temp folder holds unreadable system folders.)
     homes = [clean_home(name) for name in CLEAN_CODE_HOMES]
-    roots = {*homes, *(str(base) for base, _ in reap_clone_bases()), *clean_worktree_homes()}
-    # Linked worktrees may live outside the home and configured clone bases.
+    # Start the same bounded search at the configured scratch root, too: counting from .cache
+    # alone lost repositories below task/stage/subproject. No Git boundary, no output.
+    roots = {*homes, str(reap_agent_scratch_root()), *(str(base) for base, _ in reap_clone_bases()), *clean_worktree_homes()}
     roots.update(entry["path"] for entry in clean_worktree_entries(errors, []) if entry["kind"] == "worktree")
+    roots = {root for root in roots if clean_local_root(root)}
     found, seen, count = set(), set(), 0
     # Breadth-first, so shallow repositories are found before any budget is spent deep inside one tree.
     stack, head = [(root, False, 0, "") for root in sorted(roots)], 0
     while head < len(stack):
         folder, in_repo, depth, repo = stack[head]
         head += 1
-        if folder in seen or os.path.islink(folder) or not os.path.isdir(folder):
+        if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
             continue
         seen.add(folder)
         if depth > REAP_MAX_DEPTH or any(reap_protected(part) for part in Path(folder).parts):
@@ -1313,7 +1376,7 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
                 if reap_protected(entry.name) or not clean_directory(entry, label, errors):
                     continue
                 if entry.name in wanted or (".build" in wanted and entry.name.startswith(".build-")):
-                    if in_repo:
+                    if in_repo and clean_local_root(entry.path):
                         found.add((entry.path, repo))
                     continue
                 if entry.name == "target":
@@ -1375,13 +1438,15 @@ def clean_job_outputs(errors: list, outputs: dict) -> list[tuple[str, str]]:
     found, count = [], 0
     try:
         root = reap_canon(reap_cache_root())
+        if not clean_local_root(root):
+            return []
         jobs = sorted(e.path for e in os.scandir(root) if CLEAN_JOB_FOLDER.fullmatch(e.name) and e.is_dir(follow_symlinks=False))
     except (HostError, OSError):
         jobs = []
     stack = [(job, 0, "") for job in jobs]
     while stack:
         folder, depth, repo = stack.pop()
-        if depth > REAP_MAX_DEPTH or any(reap_protected(part) for part in Path(folder).parts):
+        if depth > REAP_MAX_DEPTH or any(reap_protected(part) for part in Path(folder).parts) or not clean_local_root(folder):
             continue
         if os.path.lexists(folder) and not os.access(folder, os.R_OK | os.X_OK):
             clean_error_once(errors, {"clean": "project-dependencies", "error": clean_tilde(folder) + ":PermissionError:EACCES"})
@@ -1435,6 +1500,7 @@ def clean_tagged_roots(errors: list, steady: bool = False) -> list[str]:
     roots.extend(root for root, _ in clean_temp_roots() if root != os.path.realpath("/tmp"))
     if not steady:
         roots.extend(entry["path"] for entry in clean_worktree_entries(errors, []) if entry["kind"] == "worktree")
+    roots = [root for root in roots if clean_local_root(root)]
     found = []
     for root in roots:
         try:
@@ -1477,7 +1543,7 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
         in_home = root in homes
         while stack:
             folder, depth = stack.pop()
-            if folder in seen:
+            if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
                 continue
             seen.add(folder)
             if os.path.lexists(folder) and not os.access(folder, os.R_OK | os.X_OK):
@@ -1523,7 +1589,7 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
 
 def clean_tagged_lock_paths(path: str) -> list[Path]:
     """Cargo's own build locks inside a tagged folder, when it is a target folder. Only existing lock files are ever taken."""
-    return [Path(path, ".cargo-lock"), Path(path, ".cargo-build-lock"), *reap_cargo_locks(path)]
+    return reap_cargo_locks(path)
 
 
 def clean_tagged_live_job(path: str) -> None:
@@ -1657,11 +1723,6 @@ def clean_tagged_gates(entry: dict, table: dict | None) -> None:
     clean_once(("tagged-static", path), lambda: clean_tagged_static(path, root), table is None)
 
 
-def clean_rust_lock_paths(target: str, repo: str) -> list[Path]:
-    # Include root locks as well as Cargo's profile/triple locks; the engine scan is bounded.
-    return [reap_queue_lock(repo), Path(target, ".cargo-lock"), Path(target, ".cargo-build-lock"), *reap_cargo_locks(target)]
-
-
 def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
     """Shared repository, ownership and process proof for regenerable project output; return its idle limit."""
     path, repo = entry["path"], entry["repo"]
@@ -1669,9 +1730,13 @@ def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
         raise ReapRefused("outside-repository")
     if clean_regen_shipped(path, repo):
         raise ReapRefused("vendored-path")
+    if not clean_local_root(path):
+        raise ReapRefused("outside-home-volume")
     proof = tuple(entry.get("proof") or CLEAN_OUTPUT_PROOF)
     def static():  # nothing here depends on how long the project has been quiet, so one pass proves it once
         clean_folder_gates(path)
+        if clean_swift_parent(os.path.basename(path)):
+            raise ReapRefused("swift-build-reserved")
         if os.path.basename(path) in CLEAN_WIDE_OUTPUTS:
             found = clean_release_like(path)
             if found:
@@ -1747,7 +1812,7 @@ def clean_project_gates(entry: dict, table: dict | None) -> None:
     clean_check_repo_idle(entry, limit, table is None)
 
 
-CLEAN_REGEN_SCOPED = ("rust-build-output", "project-dependencies")
+CLEAN_REGEN_SCOPED = ("rust-build-output", "project-dependencies", "swift-module-caches")
 CLEAN_REGEN_QUIET_HOURS = 2        # regenerable output in a job or scratch folder: its own quiet window, not the folder's evidence window
 CLEAN_REGEN_EMERGENCY_HOURS = 0.5  # at or above cleanEmergencyPercent
 
@@ -1946,14 +2011,87 @@ def clean_temp_folder_gates(path: str, entry: dict) -> None:
         clean_memo_put(("temp-folder-git", path), True)
 
 
+CLEAN_SWIFT_CACHES = ("SDKExplicitPrecompiledModules", "SDKStatCaches.noindex", "ModuleCache.noindex")
+CLEAN_SWIFT_BUSY = ("xcode", "xcodebuild", "swift", "swiftpm", "swift-build", "swift-test", "swift-package", "swiftc",
+                    "swift-frontend", "sourcekit-lsp", "clang", "clang++", "xcbuild", "xcbuildservice")
+
+
+def clean_swift_gates(entry: dict, table: dict | None) -> None:
+    """Only compiled SDK module/stat caches. Never sweep the enclosing build, its products or checkouts."""
+    path, repo = entry["path"], entry["repo"]
+    leaf = Path(path)
+    build = leaf.parent.parent
+    manifest = build.parent / "Package.swift"
+    if leaf.name not in CLEAN_SWIFT_CACHES or leaf.parent.name != "out" or build.name != ".build" \
+            or reap_canon(path) != path or not reap_inside(str(build), repo) or not reap_cachedir_tagged(str(build)):
+        raise ReapRefused("unproved-swift-build")
+    busy = sorted(set(CLEAN_SWIFT_BUSY) & clean_running())
+    if busy:
+        raise ReapRefused("in-use:" + ",".join(busy))
+    def verify():
+        if not stat.S_ISREG(os.lstat(manifest).st_mode) or reap_git(repo, "ls-files", "--error-unmatch", "--", os.path.relpath(manifest, repo))[0]:
+            raise ReapRefused("unproved-swift-manifest")
+        payload = False
+        root_info = os.lstat(path)
+        if root_info.st_uid != os.getuid() or getattr(root_info, "st_flags", 0) or not stat.S_ISDIR(root_info.st_mode):
+            raise ReapRefused("unsafe-swift-cache-root")
+        stamps, children = {"": reap_scratch_entry(root_info)}, {"": set()}
+        def visit(rel, name, info, level, device):
+            nonlocal payload
+            if info is None or info.st_dev != device or info.st_uid != os.getuid() or getattr(info, "st_flags", 0):
+                raise ReapRefused("unsafe-swift-cache-member")
+            stamps[rel] = reap_scratch_entry(info)
+            children[os.path.dirname(rel)].add(name)
+            if stat.S_ISDIR(info.st_mode) and leaf.name == "ModuleCache.noindex" and level == 0 and re.fullmatch(r"[A-Z0-9]{4,32}", name):
+                children[rel] = set()
+                return True
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ReapRefused("unsafe-swift-cache-member")
+            if not level and name in ("modules.timestamp", "Session.modulevalidation"):
+                return False
+            pattern = r"[A-Za-z0-9_.-]+-[a-f0-9]+\.sdkstatcache" if leaf.name == "SDKStatCaches.noindex" else r"[A-Za-z0-9_.-]+-[A-Z0-9]{6,}\.pcm"
+            if not re.fullmatch(pattern, name):
+                raise ReapRefused("unknown-swift-cache-member")
+            payload = True
+            return False
+        reap_fd_walk(path, visit, REAP_WALK_ENTRIES, time.monotonic() + CLEAN_RELEASE_SCAN_SECONDS)
+        if not payload:
+            raise ReapRefused("empty-swift-cache")
+        if table is None:
+            entry["_approved"] = {"stamps": stamps, "children": children}
+    clean_once(("swift-cache", path), verify, table is None)
+    clean_stale_tree(path, 24, strict=True, fresh=table is None, output=entry)
+    clean_project_gates(entry, table)
+    if entry.get("_swiftLock") != reap_scratch_entry(os.lstat(build / ".lock")):
+        raise ReapRefused("lock-unstable:swift-build")
+    if table is None:
+        clean_output_boundary(entry)
+
+
+def clean_exact_identity(path: str) -> tuple:
+    if not os.path.isabs(path) or os.path.normpath(path) != path or any(reap_protected(n) or reap_is_git(n) for n in Path(path).parts):
+        raise ReapRefused("exact-path:expected-canonical-directory")
+    if any(os.path.islink(p) for p in reversed((Path(path), *Path(path).parents))) or not clean_local_root(path):
+        raise ReapRefused("exact-path:alias-or-other-volume")
+    info = os.lstat(path)
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        raise ReapRefused("exact-path:expected-owned-directory")
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
 def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
     path, kind = entry["path"], entry["name"]
+    clean_output_boundary(entry)
+    if "exactIdentity" in entry and clean_exact_identity(path) != entry["exactIdentity"]:
+        raise ReapRefused("exact-path:identity-changed")
     if kind == "tagged-caches":  # its own window: a job folder's evidence window (clean_scratch_debris_gates) does not apply to a cache
         return clean_tagged_gates(entry, table)
     if kind in CLEAN_RECLAIM_NAMES:   # each with its own windows and proofs (the reclaim rules), not a job folder's evidence window
         return clean_reclaim_gates(entry, table)
     if not clean_job_idle_scope(path, entry) and not (kind == "rust-build-output" and entry.get("detached")):
         clean_scratch_debris_gates(entry, table)
+    if kind == "swift-module-caches":
+        return clean_swift_gates(entry, table)
     if kind == "project-dependencies":
         clean_project_gates(entry, table)
     elif kind == "agent-leftovers" and entry.get("tempRoot"):
@@ -2044,7 +2182,14 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
     wide = bool(rung and rung["wide"])
     temp_hours = rung["temp"]["user"] if rung and rung["rung"] != 0 and rung["name"] != CLEAN_STEADY else None
     quiet = CLEAN_REGEN_EMERGENCY_HOURS if rung and rung.get("emergency") else CLEAN_REGEN_QUIET_HOURS
+    exact = clean_memo_get("exact-path")
     def add(name, path, root, **extra):
+        if exact is not None:
+            if path != exact[0]:
+                return
+            extra["exactIdentity"] = exact[1]
+            if extra.get("repo"):
+                extra["proof"] = CLEAN_OUTPUT_PROOF
         if name in CLEAN_REGEN_SCOPED:
             extra.setdefault("regenQuietHours", quiet)
         if name == "rust-build-output" and rung and rung["rung"] not in (0, CLEAN_STEADY):
@@ -2091,9 +2236,18 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                         if os.path.isdir(path) and not os.path.islink(path):
                             extra = {"checkReleaseLike": True} if sub == "build" else {}
                             add("rust-build-output", path, target, target=target, detached=True, idleHours=entry_hours, **extra)
-    if "project-dependencies" in only and idle_hours:
+    if idle_hours and only.intersection(("project-dependencies", "swift-module-caches")):
         for path, repo in clean_project_outputs(errors, wide):
-            add("project-dependencies", path, os.path.dirname(path), repo=repo, idleHours=idle_hours, proof=proof)
+            if "project-dependencies" in only and not clean_swift_parent(os.path.basename(path)):
+                add("project-dependencies", path, os.path.dirname(path), repo=repo, idleHours=idle_hours, proof=proof)
+            if "swift-module-caches" in only and os.path.basename(path) == ".build":
+                out = os.path.join(path, "out")
+                if not clean_local_root(path) or not clean_local_root(out):
+                    continue
+                for name in CLEAN_SWIFT_CACHES:
+                    leaf = os.path.join(out, name)
+                    if clean_local_root(leaf):
+                        add("swift-module-caches", leaf, out, repo=repo, idleHours=idle_hours, proof=CLEAN_OUTPUT_PROOF)
     if "tagged-caches" in only:
         hours = rung["taggedHours"] if rung else CLEAN_POLICY["taggedCacheIdleHours"]
         for path, root in clean_tagged_find(errors, bool(rung and rung["name"] == CLEAN_STEADY)) if hours else ():
@@ -2211,14 +2365,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
             continue
         try:
             with ExitStack() as stack:
-                if entry["name"] in ("rust-build-output", "project-dependencies", "tagged-caches"):
-                    if entry["name"] == "rust-build-output":
-                        locks = clean_tagged_lock_paths(entry["target"]) if entry.get("detached") else clean_rust_lock_paths(entry["target"], entry["repo"])
-                    elif entry["name"] == "tagged-caches":
-                        locks = clean_tagged_lock_paths(entry["path"])
-                    else:
-                        locks = [reap_queue_lock(entry["repo"])]
-                    stack.enter_context(reap_locks(locks, create=False))
+                clean_output_locks(stack, entry, False)
                 clean_extra_gates(entry, table)
         except (ReapRefused, OSError) as error:
             entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
@@ -2233,7 +2380,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 continue
             parent = entry["path"]
             for child in clean_scan(parent, "agent-leftovers", errors):
-                if reap_protected(child.name) or not clean_directory(child, "agent-leftovers", errors):
+                if reap_protected(child.name) or clean_swift_parent(child.name) or not clean_directory(child, "agent-leftovers", errors):
                     continue
                 manifests = clean_output_manifests(child.name, CLEAN_PROJECT_OUTPUTS)
                 if manifests is None:
@@ -2630,7 +2777,9 @@ def clean_coord_regenerable(path: str) -> str | None:
     `dist` / `.cloudflare` beside its project's manifest, and a `dist` holding no release artifact."""
     name, parent = os.path.basename(path), os.path.dirname(path)
     if name == "target" or name.endswith("-target"):
-        return None if clean_tagged_cargo_target(path) else "not-a-cargo-target"
+        if not clean_tagged_cargo_target(path):
+            return "not-a-cargo-target"
+        return "release-artifact:cargo-target" if reap_target_release_bearing(path) else None
     if not any(os.path.isfile(os.path.join(parent, m)) for m in CLEAN_COORD_MANIFESTS.get(name, ())):
         return "no-manifest-beside"
     if name == "dist":
@@ -2664,7 +2813,9 @@ def clean_coord_gates(entry: dict, table: dict | None) -> None:
     else:
         raise ReapRefused("job-live:" + status[:40])
     repo, broken = clean_coord_repo(path, job_dir)
-    if repo and not broken:   # in a worktree: only output git ignores and tracks nothing of
+    if broken:
+        raise ReapRefused("git-error:broken-worktree")
+    if repo:   # in a worktree: only output git ignores and tracks nothing of
         clean_once(("coord-git", path), lambda: reap_git_proof(repo, path, CLEAN_IGNORED_PROOF), table is None)
     if status in CLEAN_COORD_IDLE:   # untouched: the project around the output (its files and git state), then the output itself
         if repo and not broken:
@@ -2684,7 +2835,7 @@ def clean_coord_entries(errors: list, settings: dict, add) -> None:
     count = 0
     for configured_root in settings["coordinatorRoots"]:
         root = clean_expand(configured_root)
-        if not os.path.isdir(root) or os.path.islink(root):
+        if not clean_local_root(root):
             continue
         root = reap_canon(root)
         jobs = [e for e in clean_scan(root, "coordinator-outputs", errors) if CLEAN_JOB_FOLDER.fullmatch(e.name)
@@ -2693,6 +2844,8 @@ def clean_coord_entries(errors: list, settings: dict, add) -> None:
             stack = [(job.path, 0)]
             while stack:
                 folder, depth = stack.pop()
+                if not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
+                    continue
                 # A job's own folder that cannot be listed is an error; a folder inside it that its job made unreadable (private
                 # material) is simply not entered: nothing in it becomes a candidate.
                 entries = clean_scan(folder, "coordinator-outputs", errors if not depth else [])
@@ -3514,10 +3667,13 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                 errors.append({"clean": spec["name"], "path": clean_tilde(root), "error": clean_os_refusal(error)})
                 continue
             small = None
-            if spec.get("minBytes"):   # a cache this small is left alone: it is cheaper to keep than to fetch again
+            threshold = spec.get("minBytes")
+            if spec["name"] == "cargo-registry" and Path(root).parent.name == "registry":
+                threshold = 256 << 20  # avoid repeatedly downloading a small registry between builds
+            if threshold:
                 size = reap_metadata_size(root, CLEAN_SIZE_SECONDS)
-                if not size["complete"] or (size["bytes"] or 0) < spec["minBytes"]:
-                    small = f"below-threshold:{(size['bytes'] or 0) >> 20}MB-of-{spec['minBytes'] >> 20}MB" if size["complete"] \
+                if not size["complete"] or (size["bytes"] or 0) < threshold:
+                    small = f"below-threshold:{(size['bytes'] or 0) >> 20}MB-of-{threshold >> 20}MB" if size["complete"] \
                         else "size-incomplete:" + str(size.get("reason"))
             for child in sorted(clean_scan(root, spec["name"], errors), key=lambda c: c.name):
                 entry = {"name": spec["name"], "kind": "folder-cache", "path": child.path, "root": root, "paths": [child.path], "tier": "safe"}
@@ -3528,7 +3684,11 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                         raise ReapRefused(small)
                     if busy:
                         raise ReapRefused("in-use:" + ",".join(busy))
-                    clean_folder_gates(child.path)
+                    if spec["name"] == "cargo-registry":
+                        with reap_locks(clean_package_locks(root), create=False):
+                            clean_folder_gates(child.path)
+                    else:
+                        clean_folder_gates(child.path)
                 except ReapRefused as refusal:
                     entry["keep"] = str(refusal)
                 except OSError as error:
@@ -3672,12 +3832,17 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
     result = {"checks": []}
     free_before = clean_free()
     try:
+        entry.pop("_approved", None)
         last_look()
+        approved = entry.pop("_approved", None)
+        if entry["name"] == "swift-module-caches" and not approved:
+            raise ReapRefused("swift-member-proof-missing")
     except (ReapRefused, OSError) as refusal:
         reason = str(refusal) if isinstance(refusal, ReapRefused) else clean_os_refusal(refusal)
         clean_receipt("result", entry, run_id, outcome="refused", reason=reason)
         raise ReapRefused(reason)
-    reap_remove_and_verify(fence, path, before, result, allow_git, templates=entry.get("templates") or frozenset())
+    reap_remove_and_verify(fence, path, before, result, allow_git, templates=entry.get("templates") or frozenset(),
+                           **({"approved": approved} if approved is not None else {}))
     if result["outcome"] == "deleted" and entry["kind"] == "worktree":
         result["checks"].append(reap_worktree_forget(os.path.join(entry["repo"], ".git"), entry["gitdir"], path))
     after = clean_free()
@@ -3772,6 +3937,54 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
                       removed=0, skipped=skipped_count, dfDeltaBytes=df_delta)
 
 
+def clean_package_locks(root: str) -> list[Path]:
+    return [Path(root).parent.parent / name for name in (".package-cache", ".package-cache-mutate")]
+
+
+def clean_output_locks(stack: ExitStack, entry: dict, apply: bool) -> None:
+    """Probe the same producer locks on preview; hold them through the result receipt on apply."""
+    name, path = entry["name"], entry["path"]
+    clean_output_boundary(entry)
+    if name == "tagged-caches":
+        stack.enter_context(reap_locks(clean_tagged_lock_paths(path), create=False))
+        return
+    if name not in CLEAN_REGEN_SCOPED and name != "coordinator-outputs":
+        return
+    repo, target = entry.get("repo"), entry.get("target")
+    if name == "coordinator-outputs":
+        repo, broken = clean_coord_repo(path, entry["root"])
+        if broken:
+            raise ReapRefused(clean_coord_regenerable(path) or "git-error:broken-worktree")
+        if os.path.basename(path) == "target" or path.endswith("-target"):
+            target = path
+    parent = os.path.dirname(target or path)
+    projects = {parent}
+    if repo:
+        projects.add(repo)
+    if target:
+        projects.add(target)
+    if name == "swift-module-caches":
+        build = Path(path).parent.parent
+        projects = {repo, str(build.parent)}
+    locks = sorted({reap_queue_lock(p) for p in projects})
+    held = stack.enter_context(reap_locks(locks, create=apply))
+    if apply and held != len(locks):
+        raise ReapRefused("lock-unavailable:project-queue")
+    if target:
+        stack.enter_context(reap_locks(reap_cargo_locks(target), create=False))
+    if name == "swift-module-caches":
+        lock = build / ".lock"
+        if reap_canon(str(build)) != str(build) or lock.is_symlink():
+            raise ReapRefused("lock-unavailable:swift-build")
+        info = os.lstat(lock)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.getuid():
+            raise ReapRefused("lock-unavailable:swift-build")
+        held = stack.enter_context(reap_locks([lock], create=False))
+        if held != 1 or reap_scratch_entry(info) != reap_scratch_entry(os.lstat(lock)):
+            raise ReapRefused("lock-unavailable:swift-build")
+        entry["_swiftLock"] = reap_scratch_entry(info)
+
+
 def clean_act(entry: dict, run_id: str, days: int) -> None:
     if entry["kind"] == "tool-cache":
         return clean_run_tool(entry, run_id)
@@ -3779,18 +3992,7 @@ def clean_act(entry: dict, run_id: str, days: int) -> None:
         return clean_remove_temp_files(entry, run_id)
     if entry["kind"] == "debris":
         with ExitStack() as stack:
-            if entry["name"] in ("rust-build-output", "project-dependencies"):
-                if entry["name"] == "rust-build-output" and entry.get("detached"):
-                    stack.enter_context(reap_locks(clean_tagged_lock_paths(entry["target"]), create=False))
-                else:
-                    held = stack.enter_context(reap_locks([reap_queue_lock(entry["repo"])], create=True))
-                    if held != 1:
-                        raise ReapRefused("lock-unavailable:project-queue")
-                    if entry["name"] == "rust-build-output":
-                        # The canonical queue flock is already held; take only Cargo's existing locks here.
-                        stack.enter_context(reap_locks(clean_rust_lock_paths(entry["target"], entry["repo"])[1:], create=False))
-            if entry["name"] == "tagged-caches":  # Cargo's own build locks, held through the removal
-                stack.enter_context(reap_locks(clean_tagged_lock_paths(entry["path"]), create=False))
+            clean_output_locks(stack, entry, True)
             clean_remove_folder(entry, run_id, entry["root"], bool(entry.get("allowGit")), lambda: clean_extra_gates(entry))
             if entry["name"] == "overflow-retention" and entry.get("outcome") == "removed":
                 clean_overflow_unlink(entry)
@@ -3815,7 +4017,10 @@ def clean_act(entry: dict, run_id: str, days: int) -> None:
             raise ReapRefused("in-use:" + ",".join(busy))
         clean_folder_gates(path)
         reap_holders(path, path)
-    clean_remove_folder(entry, run_id, entry["root"], False, last_look)
+    with ExitStack() as stack:
+        if entry["name"] == "cargo-registry":
+            stack.enter_context(reap_locks(clean_package_locks(entry["root"]), create=False))
+        clean_remove_folder(entry, run_id, entry["root"], False, last_look)
 
 
 # ---- archive, then remove (the ladder's last rung) ------------------------------------------------------------------------------------
@@ -4023,7 +4228,7 @@ def clean_inventory() -> list[dict]:
 
 def clean_shown(entry: dict) -> dict:
     out = {k: v for k, v in entry.items()
-           if k not in ("spec", "git", "gitdir", "paths", "sizePaths", "root", "repo", "templates", "listCommand",
+           if k not in ("spec", "git", "gitdir", "paths", "sizePaths", "root", "repo", "templates", "listCommand", "_approved", "_swiftLock",
                         "files", "tempRoot", "allowGit", "regenChild", "uvArchive", "companion")}
     for key in ("path",):
         if out.get(key):
@@ -4109,8 +4314,28 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
                     cached = reap_audit_cached(conn, job)
                     kept(blocker, 1, sum(e.get("bytes") or 0 for e in (cached or {}).get("entries", []) if e.get("state") != "gone"))
                     continue
-                items, notes = reap_job_items(job, clones)
-                items = reap_output_order([i for i in items if keep(i)])
+                items, notes = reap_job_items(job, clones, include_offloaded=False)
+                for note in notes:
+                    if note.startswith("scan incomplete:"):
+                        out["incomplete"] = out["incomplete"] or f"job-scan-incomplete:{job['id']}"
+                        kept("job-scan-incomplete", 1, 0)
+                    elif note.startswith("unreadable:"):
+                        out["incomplete"] = out["incomplete"] or f"job-cache-unreadable:{job['id']}"
+                        kept("job-cache-unreadable", 1, 0)
+                # Recompute each disposition on every rung. Only an identical, still non-disposable
+                # listing may repeat a previous hold; never reuse a deletion proof or a live check.
+                pending = []
+                for item in items:
+                    if item.get("ownership") == "job-cache-dir-offloaded" or not keep(item):
+                        continue
+                    key = ("job-hold", job["id"], item["path"], item.get("class"), item.get("retention"))
+                    held_reason = clean_memo_get(key)
+                    if held_reason and item.get("retention") != REAP_DISPOSABLE:
+                        kept(held_reason, 1, 0)
+                        out["repeatedHolds"] = out.get("repeatedHolds", 0) + 1
+                    else:
+                        pending.append(item)
+                items = reap_output_order(pending)
                 if not items:
                     continue
                 if not dry_run:
@@ -4124,8 +4349,13 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
                 results, stopped = reap_sweep(items, "audit" if dry_run else "delete", ctx)
                 after = clean_free()
                 out["jobs"] += 1
+                out["changedJobs"] = out.get("changedJobs", 0) + int(any(r["outcome"] == "deleted" for r in results))
                 out["items"] += len(results)
                 for result in results:
+                    if result.get("outcome") == "refused" and str(result.get("reason")).startswith("retention-preserved:") \
+                            and result.get("retention") not in (None, REAP_DISPOSABLE):
+                        key = ("job-hold", job["id"], result["path"], result["class"], result["retention"])
+                        clean_memo_put(key, result["reason"])
                     size = result["bytes"] or 0
                     if result["outcome"] == "deleted":
                         out["removedBytes"] += size
@@ -4214,10 +4444,17 @@ def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False
 
 
 def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, report: bool = True, policy: dict | None = None,
-               escalate: bool | None = None, steady: bool = False) -> dict:
+               escalate: bool | None = None, steady: bool = False, *, exact_path: str | None = None) -> dict:
     CLEAN_MEMO.data = {}
     try:
-        return clean_pass_run(dry_run, deep, only, report, policy, escalate, steady)
+        if exact_path is not None:
+            if not only or len(only) != 1 or only[0] not in CLEAN_EXACT_RULES or steady or deep:
+                raise HostError("--exact-path requires a single --only rule: " + ", ".join(CLEAN_EXACT_RULES))
+            clean_memo_put("exact-path", (exact_path, clean_exact_identity(exact_path)))
+        out = clean_pass_run(dry_run, deep, only, report, policy, escalate, steady)
+        if exact_path is not None and not out["items"]:
+            raise HostError("exact-path:not-discovered-by-rule")
+        return out
     finally:
         CLEAN_MEMO.data = None
 
@@ -4255,6 +4492,11 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             names &= set(CLEAN_STEADY_NAMES)
         days = rung["worktreeHours"] / 24
         entries = clean_plan(names, deep, errors, skipped, days, rung["projectHours"], rung)
+        exact = clean_memo_get("exact-path")
+        if exact is not None:
+            entries = [e for e in entries if e.get("path") == exact[0] and e.get("exactIdentity") == exact[1] and e["kind"] == "debris"]
+            if errors:
+                raise HostError("exact-path:discovery-incomplete: " + str(errors[0])[:200])
         for entry in entries:
             prior = attempted.get(clean_entry_key(entry))
             if prior is not None and "keep" not in entry:
@@ -4334,7 +4576,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                         current = clean_occupancy(clean_disk(), low)
                 if sweeps and not stopped and (steady or current["goalMet"] is not True):
                     swept = clean_job_sweep(rung, False, run_id, None if steady else (lambda: clean_occupancy(clean_disk(), low)["goalMet"] is True))
-                    report_rung["done"] += swept["jobs"]
+                    report_rung["done"] += swept.get("changedJobs", 0)
                     report_rung["removedBytes"] += swept["removedBytes"]
                     report_rung["jobs"] = {k: swept[k] for k in ("jobs", "items", "removedBytes", "incomplete")}
                     errors.extend(swept["errors"])
@@ -4348,6 +4590,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             job_paths.update(swept["candidatePaths"])
             errors.extend(swept["errors"])
             jobs_kept = swept["kept"]
+        if "jobs" in report_rung and swept.get("repeatedHolds"):
+            report_rung["jobs"]["repeatedHolds"] = swept["repeatedHolds"]
         if dry_run:
             preview.extend(found)
             cumulative = clean_preview_bytes(preview, job_paths, include_overflow)
@@ -4367,7 +4611,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         clean_size_all(sized)  # size only reported blockers still present on the last rung
         for entry in sized:
             entry["paths"] = []
-    dedupe_out = clean_dedupe(chosen, dry_run, policy) if CLEAN_DEDUPE_NAME in chosen and (dry_run or steady or initial["goalMet"] is not True) else None
+    dedupe_out = clean_dedupe(chosen, dry_run, policy) if CLEAN_DEDUPE_NAME in chosen and not stopped and (dry_run or steady or current["goalMet"] is not True) else None
     compress_out = clean_compress(chosen, dry_run, policy) if CLEAN_COMPRESS_NAME in chosen and not stopped else None
     if not dry_run:
         clean_forget_refusals()
@@ -4397,6 +4641,11 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
            "errors": errors + [{"clean": e["name"], "path": clean_tilde(e.get("path") or ""), "error": e["outcome"], "reason": e.get("reason")} for e in failed]}
     if dedupe_out is not None:
         out["dedupe"] = dedupe_out
+        if dedupe_out.get("incomplete"):
+            out["incomplete"] = dedupe_out["incomplete"]
+        # The automatic receipt reads top-level errors. Keep discovery failures visible there too.
+        out["errors"].extend(e for e in dedupe_out.get("errors", []) if e.get("error", "").startswith(
+            ("discovery-incomplete:", "discovery-cursor-", "invalid-discovery-cursor")))
     if compress_out is not None:
         out["compress"] = compress_out
     if not dry_run:
@@ -4414,7 +4663,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
 # every path keeps its exact bytes, mode and times and stays independently writable. Nothing is deleted. Executables and Mach-O
 # files are never touched (rewriting code changes how macOS validates it; 2026-10-30 compressed binaries were SIGKILLed), nor
 # anything under .git, a symlink, a hard-linked file, or a file changed in the last six hours. A running job's folder is never
-# entered. macOS only (`cp -c` is APFS clonefile); elsewhere the target says why it was skipped.
+# entered. macOS only: require an exclusive native clone, never an overwriting copy.
 CLEAN_DEDUPE_NAME = "dedupe-clones"
 CLEAN_DEDUPE_MIN_BYTES = 256 * 1024
 CLEAN_DEDUPE_MIN_AGE_SECONDS = 6 * 3600
@@ -4429,6 +4678,10 @@ CLEAN_DEDUPE_DEP_MIN_BYTES = 16 * 1024          # dependency trees are mostly sm
 CLEAN_DEDUPE_DEP_MIN_AGE_SECONDS = 30 * 60      # an installer finishes writing long before this; the swap re-checks inode, size, mtime and hash
 CLEAN_DEDUPE_COORD_IDLE = ("done", "failed", "cancelled", "interrupted", "parked", "blocked")
 CLEAN_DEDUPE_DEP_SECONDS = 60
+CLEAN_DEDUPE_PASS_SECONDS = 90  # mixed passes yield the cleanup lease between files; a dedicated run remains exhaustive
+CLEAN_DEDUPE_CURSOR = "clean:dedupe-next-v1"  # one bounded list of numeric offsets, never a path or permission
+CLEAN_DEDUPE_DEP_CURSOR = "clean:dedupe-discovery-v1"  # base and at most five directory ordinals
+CLEAN_DEDUPE_READ = os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW_ANY", os.O_NOFOLLOW)
 
 
 def clean_dedupe_in_deps(path: str) -> bool:
@@ -4436,28 +4689,26 @@ def clean_dedupe_in_deps(path: str) -> bool:
     return any(part in CLEAN_DEDUPE_DEP_NAMES for part in Path(path).parts[:-1])
 
 
-def clean_dedupe_clonefile(source: str, target: str) -> bool:
-    """clonefile(2) through libc, no subprocess per file (300 000 small files took minutes with `cp -c`). False when unavailable."""
+def clean_dedupe_clonefile(source, target: str, parent=None) -> bool:
+    """Both native calls fail on EEXIST. Dedupe pins the source and target directory; compression passes paths."""
     try:
         libc = ctypes.CDLL("libc.dylib", use_errno=True)
-        fn = libc.clonefile
+        fn = libc.clonefile if parent is None else libc.fclonefileat
     except (OSError, AttributeError):
         return False
-    if fn(source.encode(), target.encode(), 0x0001) != 0:   # CLONE_NOFOLLOW
+    args = (os.fsencode(source), os.fsencode(target), 0x0001) if parent is None else (source, parent, os.fsencode(target), 0)
+    if fn(*args) != 0:
         error = ctypes.get_errno()
         raise OSError(error, f"clonefile failed: {os.strerror(error)}")
     return True
 
 
-def clean_dedupe_clone(source: str, target: str) -> None:
-    """APFS clone of `source` at `target` (a new path). Raises OSError with the cause."""
+def clean_dedupe_clone(source, target: str, parent=None) -> None:
+    """No cp fallback: it can overwrite an unrelated file or silently make a physical copy."""
     if os.uname().sysname != "Darwin":
         raise OSError("APFS clones need macOS")
-    if clean_dedupe_clonefile(source, target):
-        return
-    done = subprocess.run(["/bin/cp", "-c", source, target], capture_output=True, text=True, errors="replace", timeout=300)
-    if done.returncode != 0:
-        raise OSError(f"cp -c failed: {(done.stderr or '').strip()[:200]}")
+    if not clean_dedupe_clonefile(source, target, parent):
+        raise OSError("exclusive APFS clone unavailable")
 
 
 def clean_dedupe_candidate(path: str, at: float):
@@ -4475,12 +4726,12 @@ def clean_dedupe_candidate(path: str, at: float):
     deps = clean_dedupe_in_deps(path)
     floor = CLEAN_DEDUPE_DEP_MIN_BYTES if deps else CLEAN_DEDUPE_MIN_BYTES
     quiet = CLEAN_DEDUPE_DEP_MIN_AGE_SECONDS if deps else CLEAN_DEDUPE_MIN_AGE_SECONDS
-    if (not stat.S_ISREG(info.st_mode) or info.st_size < floor or info.st_nlink != 1 or info.st_mode & 0o111
-            or at - max(info.st_mtime, info.st_ctime) < quiet):
+    if (not stat.S_ISREG(info.st_mode) or info.st_size < floor or info.st_nlink != 1 or info.st_mode & 0o7111
+            or info.st_uid != os.getuid() or getattr(info, "st_flags", 0) or at - max(info.st_mtime, info.st_ctime) < quiet):
         return None
     try:
-        with open(path, "rb") as handle:
-            if handle.read(4) in CLEAN_DEDUPE_MACHO:
+        with os.fdopen(os.open(path, CLEAN_DEDUPE_READ), "rb") as handle:
+            if not os.path.samestat(info, os.fstat(handle.fileno())) or handle.read(4) in CLEAN_DEDUPE_MACHO:
                 return None
     except OSError:
         return None
@@ -4514,57 +4765,82 @@ def clean_dedupe_private_bytes(path: str):
         return None
 
 
-def clean_dedupe_walk(roots: list, at: float, skip_roots=()):
-    """Candidate (path, lstat) pairs below the roots, same device as each root, never entering .git, protected names,
-    skipped job-cache roots, or a symlink."""
-    skip_list = tuple(reap_canon(r) for r in skip_roots if r)
-    skip_folded = frozenset(reap_fold(s) for s in skip_list)
-    for root in roots:
+def clean_dedupe_walk(roots: list, at: float, skip_roots=(), expired=None, cursor=None):
+    """Preorder traversal. Resume by ordinal, not path: even a stale hint can only skip work, never admit it."""
+    skips = {reap_fold(reap_canon(r)) for r in skip_roots if r}
+    start = tuple(cursor or ())
+    position = cursor if cursor is not None else []
+
+    def walk(folder, device, prefix):
+        if len(prefix) > REAP_MAX_DEPTH or (expired and expired()):
+            return
+        try:
+            fd = os.open(folder, REAP_ROOT_FLAGS)
+            try:
+                if os.fstat(fd).st_dev != device:
+                    return
+                names = sorted(os.listdir(fd))
+            finally:
+                os.close(fd)
+        except OSError:
+            return
+        offset = start[len(prefix)] if len(start) > len(prefix) and start[:len(prefix)] == prefix else 0
+        for i in range(offset, len(names)):
+            if expired and expired():
+                return
+            name = names[i]
+            if reap_is_git(name) or reap_protected(name):
+                continue
+            full = os.path.join(folder, name)
+            if reap_fold(full) in skips:
+                continue
+            position[:] = (*prefix, i)
+            try:
+                info = os.lstat(full)
+            except OSError:
+                continue
+            if info.st_dev != device:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                yield from walk(full, device, (*prefix, i))
+            elif stat.S_ISREG(info.st_mode):
+                candidate = clean_dedupe_candidate(full, at)
+                if expired and expired():
+                    return
+                if candidate is not None and candidate.st_dev == device:
+                    position[:] = (*prefix, i + 1)
+                    yield full, candidate
+
+    for index, root in enumerate(sorted(roots)):
+        if start and index < start[0]:
+            continue
+        if expired and expired():
+            return
+        if reap_fold(root) in skips or reap_canon(root) != root or any(reap_protected(p) or reap_is_git(p) for p in Path(root).parts):
+            continue
         try:
             device = os.lstat(root).st_dev
         except OSError:
             continue
-        real_root = reap_canon(root)
-        if reap_fold(real_root) in skip_folded:
-            continue
-        root_skips = frozenset(reap_fold(s) for s in skip_list if reap_inside_folded(s, real_root))
-        for folder, dirs, files in os.walk(root):
-            real_folder = reap_canon(folder) if root_skips else ""
-            kept = []
-            for name in dirs:
-                if reap_is_git(name) or reap_protected(name):
-                    continue
-                full_dir = os.path.join(folder, name)
-                try:
-                    info = os.lstat(full_dir)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(info.st_mode) and info.st_dev == device \
-                        and (not root_skips or reap_fold(os.path.join(real_folder, name)) not in root_skips):
-                    kept.append(name)
-            dirs[:] = kept
-            for name in files:
-                if reap_is_git(name) or reap_protected(name):
-                    continue
-                full = os.path.join(folder, name)
-                info = clean_dedupe_candidate(full, at)
-                if info is not None and info.st_dev == device:
-                    yield full, info
+        yield from walk(root, device, (index,))
 
 
-def clean_dedupe_hash(path: str) -> str:
+def clean_dedupe_hash(path) -> str:
     digest = hashlib.blake2b(digest_size=20)
-    with open(path, "rb") as handle:
+    fd = os.dup(path) if isinstance(path, int) else os.open(path, CLEAN_DEDUPE_READ)
+    with os.fdopen(fd, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
             digest.update(block)
     return digest.hexdigest()
 
 
-def clean_dedupe_roots(cache_root, scratch_root, statuses: dict) -> list:
+def clean_dedupe_roots(cache_root, scratch_root, statuses: dict, expired=None) -> list:
     """Job folders whose job is not live (a folder no job names is skipped), plus agent scratch."""
     roots = []
     if cache_root and os.path.isdir(cache_root) and not os.path.islink(cache_root):
         for name in sorted(os.listdir(cache_root)):
+            if expired and expired():
+                break
             full = os.path.join(cache_root, name)
             status = statuses.get(name)
             if status and status not in CLEAN_DEDUPE_LIVE and os.path.isdir(full) and not os.path.islink(full):
@@ -4574,7 +4850,7 @@ def clean_dedupe_roots(cache_root, scratch_root, statuses: dict) -> list:
     return roots
 
 
-def clean_dedupe_coord_roots(policy: dict | None, errors: list) -> list:
+def clean_dedupe_coord_roots(policy: dict | None, errors: list, expired=None) -> list:
     """Coordinator job folders (policy coordinatorRoots, `J-NNNN`) whose job the batch list command reports idle. A folder the list
     does not name, or an unreadable list, adds nothing: a live job's folder is never guessed at."""
     settings = clean_reclaim_settings(policy)
@@ -4591,6 +4867,8 @@ def clean_dedupe_coord_roots(policy: dict | None, errors: list) -> list:
         if not os.path.isdir(base) or os.path.islink(base):
             continue
         for entry in clean_scan(reap_canon(base), CLEAN_DEDUPE_NAME, errors):
+            if expired and expired():
+                return roots
             hit = statuses.get(entry.name.upper())
             if CLEAN_JOB_FOLDER.fullmatch(entry.name) and hit and hit[0] in CLEAN_DEDUPE_COORD_IDLE \
                     and entry.is_dir(follow_symlinks=False) and not entry.is_symlink():
@@ -4598,93 +4876,225 @@ def clean_dedupe_coord_roots(policy: dict | None, errors: list) -> list:
     return roots
 
 
-def clean_dedupe_dep_roots(errors: list) -> list:
-    """Every `node_modules` in the clone bases (checkouts and the agent worktrees beside them), found by name only, bounded
-    in depth and time. Only dependency trees: a repository's own files there are never cloned over."""
-    found, deadline = [], time.monotonic() + CLEAN_DEDUPE_DEP_SECONDS
-    for base, _ in reap_clone_bases():
-        stack = [(str(base), 0)]
-        while stack:
-            if time.monotonic() > deadline:
-                errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-incomplete: {clean_tilde(str(base))}"})
-                return found
-            folder, depth = stack.pop()
-            try:
-                entries = list(os.scandir(folder))
-            except OSError:
-                continue
-            for entry in entries:
-                if reap_protected(entry.name) or reap_is_git(entry.name) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
-                    continue
-                if entry.name in CLEAN_DEDUPE_DEP_NAMES:
-                    found.append(entry.path)
-                elif depth < 4 and entry.name not in ("target", "dist", ".next", ".open-next", "build"):
-                    stack.append((entry.path, depth + 1))
+def clean_dedupe_dep_roots(errors: list, deadline=None, cursor=None, skip_roots=()) -> list:
+    """Bounded dependency discovery. Revisit ancestors by ordinal, never by a saved path or eligibility decision."""
+    found = []
+    start = tuple(cursor or ())
+    position = cursor if cursor is not None else []
+    limit = time.monotonic() + CLEAN_DEDUPE_DEP_SECONDS
+    deadline = limit if deadline is None else min(limit, deadline)
+
+    def excluded(name):
+        return reap_protected(name) or reap_is_git(name) or reap_fold(name) in ("fixture", "fixtures", "__fixtures__")
+
+    def walk(folder, prefix):
+        offset = start[len(prefix)] if len(start) > len(prefix) and start[:len(prefix)] == prefix else 0
+        if time.monotonic() >= deadline:
+            return False
+        fd = None
+        try:
+            fd = os.open(folder, REAP_ROOT_FLAGS)
+            if os.fstat(fd).st_dev != clean_home_device():
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            with os.scandir(fd) as entries:
+                for i, entry in enumerate(entries):
+                    if time.monotonic() >= deadline:
+                        return False
+                    if i < offset:
+                        continue
+                    # If opening a single subtree consumes the slice, its next sibling still gets a turn.
+                    position[:] = (*prefix, i + 1)
+                    if excluded(entry.name) or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                        continue
+                    path = os.path.join(folder, entry.name)
+                    if not clean_local_root(path) or any(reap_inside_folded(path, s) for s in skip_roots):
+                        continue
+                    if entry.name in CLEAN_DEDUPE_DEP_NAMES:
+                        found.append(path)
+                    elif len(prefix) < 5 and entry.name not in ("target", "dist", ".next", ".open-next", "build"):
+                        if not walk(path, (*prefix, i)):
+                            return False
+                        position[:] = (*prefix, i + 1)
+        except OSError as error:
+            clean_error_once(errors, {"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-incomplete: base {prefix[0]}: {reap_named(error)}"})
+        finally:
+            if fd is not None:
+                os.close(fd)
+        return time.monotonic() < deadline  # even an empty final scandir may have overrun
+
+    bases = reap_clone_bases()
+    for index, (base, _) in enumerate(bases):
+        if start and index < start[0]:
+            continue
+        folder = str(base)
+        if time.monotonic() >= deadline:
+            position[:] = [index]
+            errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-incomplete: deadline at base {index}"})
+            return found
+        position[:] = [index + 1] if index + 1 < len(bases) else []
+        if (any(excluded(p) for p in Path(folder).parts) or reap_canon(folder) != folder or not clean_local_root(folder)
+                or any(reap_inside_folded(folder, s) for s in skip_roots)):
+            continue
+        if not walk(folder, (index,)):
+            errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-incomplete: deadline at base {index}"})
+            return found
+    position.clear()
     return found
 
 
-def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=None, held=None, skip_roots=()) -> dict:
-    """Plan (dry run) or perform the clone-dedupe below `roots`. Each replacement is atomic: the original is untouched unless a
-    verified clone of its byte-identical twin is renamed over it while no process holds the target open."""
-    clone = clone or clean_dedupe_clone
+def clean_dedupe_metadata(fd: int):
+    """Only plain files. Darwin may attach identical provenance to both; never discard a different attribute or ACL."""
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or getattr(info, "st_flags", 0):
+        return None
+    try:
+        libc = ctypes.CDLL("libc.dylib", use_errno=True)
+        libc.acl_get_fd_np.restype = ctypes.c_void_p
+        ctypes.set_errno(0)
+        acl = libc.acl_get_fd_np(fd, 0x100)  # ACL_TYPE_EXTENDED
+        if acl:
+            libc.acl_free(ctypes.c_void_p(acl))
+            return None
+        if ctypes.get_errno() != errno.ENOENT:
+            return None
+        buf = ctypes.create_string_buffer(128)
+        n = libc.flistxattr(fd, buf, len(buf), 0)
+        if n == 0:
+            return info.st_gid, None
+        key = b"com.apple.provenance"
+        if n != len(key) + 1 or buf.value != key:
+            return None
+        n = libc.fgetxattr(fd, key, buf, len(buf), 0, 0)
+        return (info.st_gid, buf.raw[:n]) if 0 <= n <= len(buf) else None
+    except (OSError, AttributeError):
+        return None
+
+
+def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired):
+    """Pin the destination directory through exclusive creation, validation, rename and any cleanup."""
+    folder, name = os.path.split(target)
+    temp = '.' + uuid.uuid4().hex + CLEAN_DEDUPE_TEMP
+    path = os.path.join(folder, temp)
+    parent = reap_open_nofollow(folder)
+    temp_fd = None
+    published = False
+    created = None
+    try:
+        expected = clean_compress_identity(scanned)
+        with os.fdopen(os.open(name, CLEAN_DEDUPE_READ, dir_fd=parent), 'rb') as old:
+            if clean_compress_identity(os.fstat(old.fileno())) != expected:
+                return 'changed'
+            metadata = clean_dedupe_metadata(old.fileno())
+        if metadata is None:
+            return 'metadataKept'
+        if expired():
+            return 'deferred'
+        if clone is None:
+            with os.fdopen(os.open(source, CLEAN_DEDUPE_READ), 'rb') as src:
+                clean_dedupe_clone(src.fileno(), temp, parent)
+        else:
+            clone(source, path)  # injected test double follows the same exclusive-create contract
+        # A failed create (including EEXIST) conveys no ownership, even if a file is now visible.
+        created = os.lstat(temp, dir_fd=parent)
+        temp_fd = os.open(temp, CLEAN_DEDUPE_READ, dir_fd=parent)
+        if not os.path.samestat(created, os.fstat(temp_fd)):
+            raise OSError('dedupe-temp-identity-changed')
+        if clean_dedupe_metadata(temp_fd) != metadata:
+            return 'metadataKept'
+        if expired() or clean_dedupe_hash(target) != digest or expired() or clean_dedupe_hash(temp_fd) != digest:
+            return 'changed'
+        if clean_compress_identity(os.fstat(temp_fd)) != clean_compress_identity(created):
+            raise OSError('dedupe-temp-changed')
+        os.fchmod(temp_fd, stat.S_IMODE(scanned.st_mode))
+        os.utime(temp_fd, ns=(scanned.st_atime_ns, scanned.st_mtime_ns))
+        ready = clean_compress_identity(os.fstat(temp_fd))
+        if expired():
+            return 'deferred'
+        if held(target):
+            return 'held'
+        if expired():
+            return 'deferred'
+        if (not os.path.samestat(os.fstat(parent), os.lstat(folder)) or reap_canon(folder) != folder
+                or clean_compress_identity(os.lstat(name, dir_fd=parent)) != expected
+                or clean_compress_identity(os.lstat(temp, dir_fd=parent)) != ready):
+            return 'changed'
+        os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
+        published = True
+        return None
+    finally:
+        try:
+            if temp_fd is not None and not published:
+                if not os.path.samestat(created, os.fstat(temp_fd)) or not os.path.samestat(os.lstat(temp, dir_fd=parent), created):
+                    raise OSError('dedupe-temp-identity-changed')
+                os.unlink(temp, dir_fd=parent)
+        finally:
+            if temp_fd is not None:
+                os.close(temp_fd)
+            os.close(parent)
+
+
+def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=None, held=None, skip_roots=(), deadline=None, cursor=None) -> dict:
+    """Process matches as they arrive; keep one source per digest and never cache a verification between passes."""
     held = held or clean_dedupe_held
     result = {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "roots": len(roots), "files": 0, "bytes": 0, "errors": []}
     if os.uname().sysname != "Darwin":
         result["skipped"] = "APFS clones need macOS"
         return result
     at = time.time() if at is None else at
-    by_size = {}
-    for path, info in clean_dedupe_walk(roots, at, skip_roots=skip_roots):
-        by_size.setdefault(info.st_size, []).append((path, info))
-    for size, group in by_size.items():
-        if len(group) < 2:
+    def expired():
+        if deadline is not None and time.monotonic() >= deadline:
+            result["incomplete"] = "dedupe-time-limit"
+            return True
+        return False
+    first, sources = {}, {}
+    for target, scanned in clean_dedupe_walk(roots, at, skip_roots=skip_roots, expired=expired, cursor=cursor):
+        if expired():
+            break
+        size = (scanned.st_dev, scanned.st_size)
+        # Do not hash unique sizes. The second appearance promotes the first path to a digest source.
+        if size not in sources and size not in first:
+            first[size] = target
             continue
-        by_hash = {}
-        for path, info in group:
+        group = sources.setdefault(size, {})
+        if size in first:
+            source = first.pop(size)
             try:
-                by_hash.setdefault(clean_dedupe_hash(path), []).append((path, info))
-            except OSError:
+                group[clean_dedupe_hash(source)] = source
+            except OSError as error:
+                result['errors'].append({'path': clean_tilde(source), 'error': str(error)})
+        if expired():
+            break
+        try:
+            digest = clean_dedupe_hash(target)
+            if expired():
+                break
+            source = group.setdefault(digest, target)
+            if source == target:
                 continue
-        for digest, same in by_hash.items():
-            if len(same) < 2:
+            private = clean_dedupe_private_bytes(target)
+            if private == 0:
+                result['alreadyShared'] = result.get('alreadyShared', 0) + 1
                 continue
-            same.sort(key=lambda pair: pair[0])  # deterministic: the first path by name is the source the others share
-            source = same[0][0]
-            for target, scanned in same[1:]:
-                private = clean_dedupe_private_bytes(target)
-                if private == 0:
-                    result["alreadyShared"] = result.get("alreadyShared", 0) + 1
-                    continue  # already shares every block: nothing to free, and nothing to redo
-                gain = size if private is None else private
-                if dry_run:
-                    result["files"] += 1
-                    result["bytes"] += gain
+            if expired():
+                break
+            if dry_run:
+                with os.fdopen(os.open(target, CLEAN_DEDUPE_READ), 'rb') as dst, os.fdopen(os.open(source, CLEAN_DEDUPE_READ), 'rb') as src:
+                    metadata = clean_dedupe_metadata(dst.fileno())
+                    if metadata is None or metadata != clean_dedupe_metadata(src.fileno()):
+                        result['metadataKept'] = result.get('metadataKept', 0) + 1
+                        continue
+            else:
+                reason = clean_dedupe_swap(source, target, scanned, digest, clone, held, expired)
+                if reason:
+                    result[reason] = result.get(reason, 0) + 1
                     continue
-                temp = target + CLEAN_DEDUPE_TEMP
-                try:
-                    clone(source, temp)
-                    current = os.lstat(target)
-                    scanned_id = clean_compress_identity(scanned)
-                    if clean_compress_identity(current) != scanned_id \
-                            or clean_dedupe_hash(target) != digest or clean_dedupe_hash(temp) != digest:
-                        continue  # changed since the scan: left exactly as it is
-                    os.chmod(temp, stat.S_IMODE(current.st_mode))
-                    os.utime(temp, ns=(current.st_atime_ns, current.st_mtime_ns), follow_symlinks=False)
-                    if held(target):
-                        result["held"] = result.get("held", 0) + 1
-                        continue  # an open handle would keep writing to the unlinked inode
-                    if clean_compress_identity(os.lstat(target)) != scanned_id:
-                        continue  # changed during the open-handle probe: left as it is
-                    os.rename(temp, target)
-                    result["files"] += 1
-                    result["bytes"] += gain
-                except OSError as error:
-                    result["errors"].append({"path": clean_tilde(target), "error": str(error)})
-                finally:
-                    try:
-                        os.unlink(temp)
-                    except OSError:
-                        pass
+            result['files'] += 1
+            result['bytes'] += scanned.st_size if private is None else private
+        except (OSError, ReapRefused) as error:
+            result['errors'].append({'path': clean_tilde(target), 'error': str(error)})
+    expired()  # include exhaustion in the last file, an empty walk or root enumeration
     return result
 
 
@@ -4714,6 +5124,13 @@ def clean_dedupe_job_cache_roots(policy: dict | None, cache_root: str | None = N
 def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict:
     """Clone byte-identical data files in job folders whose job is not running, and in agent scratch (dedupe.py). Removes nothing;
     the receipt says how many files and bytes were shared and how much the volume gained."""
+    deadline = None if chosen == {CLEAN_DEDUPE_NAME} else time.monotonic() + CLEAN_DEDUPE_PASS_SECONDS
+    extra_errors = []
+    def expired():
+        return deadline is not None and time.monotonic() >= deadline
+    def cutoff():
+        return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "incomplete": "dedupe-time-limit",
+                "files": 0, "bytes": 0, "errors": extra_errors}
     effective_policy = policy if policy is not None else load_policy()
     try:
         with db() as conn:
@@ -4729,28 +5146,106 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
         raise
     except Exception:
         scratch = None
-    extra_errors: list = []
     try:
-        roots = clean_dedupe_roots(cache, scratch, statuses)
+        if expired():
+            return cutoff()
+        roots = clean_dedupe_roots(cache, scratch, statuses, expired=expired)
+        if expired():
+            return cutoff()
         job_cache_roots = clean_dedupe_job_cache_roots(effective_policy, cache)
-        roots += clean_dedupe_coord_roots(effective_policy, extra_errors) + clean_dedupe_dep_roots(extra_errors)
+        roots += clean_dedupe_coord_roots(effective_policy, extra_errors, expired=expired)
+        if expired():
+            return cutoff()
+        # Discovery can expire before the file walker sees any roots. Keep discovery and file-walk
+        # cursors aligned to the same rediscovered batch: only advance discovery once the batch's
+        # file walk finishes (or if discovery itself overran the whole pass before the walk).
+        discovery, saved = None, None
+        start_discovery = []
+        if deadline is not None and not dry_run:
+            try:
+                with db() as conn:
+                    saved = row(conn, "SELECT value FROM meta WHERE key=?", (CLEAN_DEDUPE_DEP_CURSOR,))
+            except (sqlite3.Error, OSError) as error:
+                extra_errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-cursor-read: {error}"})
+            discovery = []
+            if saved:
+                try:
+                    hint = json.loads(saved["value"]) if len(saved["value"]) <= 128 else None
+                    if not isinstance(hint, list) or not 1 <= len(hint) <= 6 or not all(type(i) is int and 0 <= i < 2 ** 63 for i in hint):
+                        raise ValueError('invalid-discovery-cursor')
+                    discovery = hint
+                    start_discovery = list(hint)
+                except (TypeError, ValueError, RecursionError):
+                    extra_errors.append({"clean": CLEAN_DEDUPE_NAME, "error": "invalid-discovery-cursor"})
+        def persist_discovery(target, clear_file: bool = False):
+            if discovery is None or not (target or saved or clear_file):
+                return
+            try:
+                with db() as conn:
+                    if target:
+                        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_DEDUPE_DEP_CURSOR, json.dumps(target)))
+                    elif saved:
+                        conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_DEDUPE_DEP_CURSOR,))
+                    if clear_file:
+                        conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_DEDUPE_CURSOR,))
+            except (sqlite3.Error, OSError, HostError) as error:
+                extra_errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"discovery-cursor-write: {error}"})
+        # Reserve half the remaining mixed-pass window for processing the discovered files.
+        limit = None if deadline is None else (time.monotonic() + deadline) / 2
+        roots += clean_dedupe_dep_roots(extra_errors, deadline=limit, cursor=discovery, skip_roots=job_cache_roots)
+        if expired():
+            persist_discovery(discovery, clear_file=(discovery != start_discovery))
+            return cutoff()
         roots += clean_dedupe_policy_roots(effective_policy, extra_errors, job_cache_roots=job_cache_roots)
-        roots = clean_dedupe_unnested(roots, skip_roots=job_cache_roots)
+        roots = clean_dedupe_unnested(roots, skip_roots=job_cache_roots, expired=expired)
+        if expired():
+            persist_discovery(discovery, clear_file=(discovery != start_discovery))
+            return cutoff()
     except OSError as error:  # an unreadable dedupe root defers dedupe without aborting the rest of clean_pass
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"dedupe roots unreadable: {error}", "files": 0, "bytes": 0, "errors": extra_errors}
     before = clean_free()
     if dry_run:
-        result = clean_dedupe_run(roots, True, skip_roots=job_cache_roots)
-        result["errors"] = extra_errors + result["errors"]
-        return result
-    try:
-        with reap_cleanup_owner("clean"):
-            result = clean_dedupe_run(roots, False, skip_roots=job_cache_roots)
-    except ReapRefused as error:  # a busy or stopped owner defers dedupe; it never takes the whole pass down
-        return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": str(error), "files": 0, "bytes": 0, "errors": []}
-    after = clean_free()
+        result = clean_dedupe_run(roots, True, skip_roots=job_cache_roots, deadline=deadline)
+    else:
+        try:
+            with reap_cleanup_owner("clean"):
+                cursor, stored = [], None
+                if deadline is not None:
+                    with db() as conn:
+                        stored = row(conn, "SELECT value FROM meta WHERE key=?", (CLEAN_DEDUPE_CURSOR,))
+                    if stored:
+                        try:
+                            hint = json.loads(stored["value"])
+                            if not isinstance(hint, list) or len(hint) > REAP_MAX_DEPTH + 1 or not all(type(v) is int and v >= 0 for v in hint):
+                                raise ValueError('invalid-dedupe-cursor')
+                            cursor = hint
+                        except (TypeError, ValueError, RecursionError):
+                            extra_errors.append({"clean": CLEAN_DEDUPE_NAME, "error": "invalid-dedupe-cursor"})
+                result = clean_dedupe_run(roots, False, skip_roots=job_cache_roots, deadline=deadline, cursor=cursor)
+                if deadline is not None:
+                    file_unfinished = bool(result.get("incomplete") and cursor)
+                    next_discovery = start_discovery if file_unfinished else discovery
+                    if file_unfinished or stored or (discovery is not None and (next_discovery or saved)):
+                        try:
+                            with db() as conn:
+                                if file_unfinished:
+                                    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_DEDUPE_CURSOR, json.dumps(cursor)))
+                                elif stored:
+                                    conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_DEDUPE_CURSOR,))
+                                if discovery is not None and (next_discovery or saved):
+                                    if next_discovery:
+                                        conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_DEDUPE_DEP_CURSOR, json.dumps(next_discovery)))
+                                    else:
+                                        conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_DEDUPE_DEP_CURSOR,))
+                        except (sqlite3.Error, OSError, HostError) as error:
+                            extra_errors.append({"clean": CLEAN_DEDUPE_NAME, "error": f"dedupe-cursor-write: {error}"})
+        except (ReapRefused, sqlite3.Error, OSError) as error:
+            return {"name": CLEAN_DEDUPE_NAME, "dryRun": False, "skipped": str(error), "files": 0, "bytes": 0, "errors": extra_errors}
+        after = clean_free()
+        result["freedBytes"] = None if None in (before, after) else after - before
     result["errors"] = extra_errors + result["errors"]
-    result["freedBytes"] = None if None in (before, after) else after - before
+    if discovery or any(e.get("error", "").startswith("discovery-incomplete:") for e in extra_errors):
+        result.setdefault("incomplete", "dedupe-discovery-limit")
     return result
 
 
@@ -4786,12 +5281,14 @@ def clean_dedupe_policy_roots(policy: dict | None, errors: list, job_cache_roots
     return found
 
 
-def clean_dedupe_unnested(roots: list, skip_roots=()) -> list:
+def clean_dedupe_unnested(roots: list, skip_roots=(), expired=None) -> list:
     """Each root once, and none inside another (a file walked twice would be compared with itself), except a root below a
     skipped job-cache root stays independent of any ancestor above that skipped root."""
     skips = tuple(reap_canon(r) for r in skip_roots if r)
     kept = []
     for root in sorted({reap_canon(r) for r in roots}):
+        if expired and expired():
+            break
         def covered_by(parent: str) -> bool:
             if not (root == parent or root.startswith(parent.rstrip(os.sep) + os.sep)):
                 return False
@@ -5095,8 +5592,9 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
             break
         try:
             with reap_cleanup_owner("clean"):
-                for path, info in planned[start:start + CLEAN_COMPRESS_BATCH]:
+                for offset, (path, info) in enumerate(planned[start:start + CLEAN_COMPRESS_BATCH]):
                     if time.monotonic() >= deadline:
+                        result["deferred"] = len(planned) - (start + offset)
                         break
                     reason = worker(tool, path, info, deadline)
                     if reason is None:
@@ -5105,8 +5603,12 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
                     else:
                         key = reason.split(":", 1)[0]
                         result["kept"][key] = result["kept"].get(key, 0) + 1
+                        if key == "timeout":
+                            result["incomplete"] = result.get("incomplete") or "compress-timeout"
                         if key.startswith(("afsctool-exit", "gzip-exit", "gzip-verify-exit", "os-error", "bytes-differ")):
                             result["errors"].append({"clean": CLEAN_COMPRESS_NAME, "path": clean_tilde(path), "error": reason})
+                if result.get("deferred"):
+                    break
         except ReapRefused as error:  # the reaper is busy: the rest waits for the next pass
             result["skipped"] = str(error)
             result["deferred"] = len(planned) - start
@@ -5117,6 +5619,27 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
 
 
 CLEAN_PASS = clean_pass  # the pass itself, whatever a host later binds the name clean_pass to (UltraTerm wraps it to watch pressure passes)
+
+
+def clean_pass_incomplete(out: dict) -> bool:
+    """Partial work cannot earn an extended quiet period, even if the measured removal was zero."""
+    def partial(record):
+        return any(record.get(key) for key in ("stopped", "incomplete", "errors", "deferred"))
+    if partial(out) or (out.get("summary") or {}).get("failed"):
+        return True
+    for rung in out.get("rungs") or ():
+        if partial(rung) or partial(rung.get("jobs") or {}):
+            return True
+    for name in ("dedupe", "compress"):
+        result = out.get(name) or {}
+        if partial(result):
+            return True
+        if name == "compress" and (result.get("kept") or {}).get("timeout"):
+            return True
+        skipped = result.get("skipped")
+        if skipped and not (name == "compress" and skipped in ("compressLogsIdleDays is 0 (off)", "no compressLogsRoots configured")):
+            return True
+    return False
 
 
 def clean_auto_state(conn) -> dict:
@@ -5160,7 +5683,10 @@ def clean_auto_observe(conn, policy: dict, disk: dict | None, event=None) -> str
     floor = float(policy.get("cleanFloorGB", 10)) * 1024 ** 3
     growth = float(policy.get("cleanGrowthGB", 5)) * 1024 ** 3
     urgent = previous is not None and disk["freeBytes"] < previous and (disk["freeBytes"] < floor or previous - disk["freeBytes"] >= growth)
-    quiet = state.get("removedBytes") == 0 and not urgent and not (event is not None and event != state.get("event"))
+    last_percent = clean_numeric(state.get("usedPercent"))
+    crossed = percent >= high and (state.get("goalMet") is True or (last_percent is not None and last_percent < high))
+    released = event is not None and event != state.get("event")
+    quiet = state.get("removedBytes") == 0 and not (state.get("incomplete") or urgent or crossed or released)
     if state and now() - float(state.get("at") or 0) < (CLEAN_AUTO_QUIET_SECONDS if quiet else CLEAN_AUTO_SECONDS):
         return None
     if not state:
@@ -5202,20 +5728,24 @@ def clean_auto(conn, policy: dict, actions: list, errors: list, event=None) -> N
     if not reason:
         return clean_steady_tick(conn, policy, actions, errors)
     event = policy.get("cleanEventToken") if event is None else event
-    def save(measurement, goal_met, removed=None, running=False):
+    def save(measurement, goal_met, removed=None, running=False, incomplete=False):
         state = {"at": now(), "freeBytes": measurement.get("freeBytes") if measurement else None,
+                 "usedPercent": clean_occupancy(measurement, clean_goals(policy)[1])["usedPercent"],
                  "goalMet": goal_met, "event": event, "removedBytes": removed, **({"running": True} if running else {})}
+        if incomplete:
+            state["incomplete"] = True
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_AUTO_KEY, json.dumps(state)))
     save(disk, False, running=True)
     try:
         out = clean_pass(False, report=False, policy=policy)
     except (HostError, ReapRefused, OSError) as error:
+        save(disk, False, incomplete=True)
         errors.append({"clean": "auto", "error": str(error)})
         return
     after = out.get("diskAfter")
     freed = after["freeBytes"] - disk["freeBytes"] if after and disk else None
     removed = out["summary"].get("removedBytes")  # None: the pass did not say, which is not "nothing" (no quiet wait)
-    save(after, out["goalMet"], removed)
+    save(after, out["goalMet"], removed, incomplete=clean_pass_incomplete(out))
     actions.append({"did": "cleaned-at-disk-pressure", "reason": reason, "usedPercent": clean_occupancy(disk, policy.get("cleanToPercent", 80))["usedPercent"],
                     "atPercent": policy.get("cleanAtPercent", 85), "toPercent": policy.get("cleanToPercent", 80),
                     "goalMet": out["goalMet"], "remainingBytes": out["remainingBytes"],

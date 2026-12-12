@@ -341,12 +341,13 @@ class CoordinatorOutputs(Reclaim):
         self.assertNotIn("keep", self.item(planned, old / "node_modules"))
         self.assertTrue(self.item(planned, held / "node_modules")["keep"].startswith("in-use:"))
         self.assertTrue(self.item(planned, unknown / "node_modules")["keep"].startswith("job-status-unknown:exit-1"))
-        self.assertNotIn("keep", self.item(planned, broken / "node_modules"))
+        self.assertEqual(self.item(planned, broken / "node_modules")["keep"], "git-error:broken-worktree")
         self.assertEqual(self.item(planned, broken / "lib" / "node_modules")["keep"], "no-manifest-beside")
         self.assertFalse([i for i in planned["items"] if i["path"].endswith("build-cache")])
         out = self.run_clean("coordinator-outputs")
-        self.assertFalse((old / "node_modules").exists() or (broken / "node_modules").exists() or (broken / "target").exists())
-        for kept in (recent / "node_modules", held / "node_modules", unknown / "node_modules", broken / "lib" / "node_modules", broken / "build-cache"):
+        self.assertFalse((old / "node_modules").exists())
+        for kept in (recent / "node_modules", held / "node_modules", unknown / "node_modules", broken / "node_modules",
+                     broken / "target", broken / "lib" / "node_modules", broken / "build-cache"):
             self.assertTrue(kept.exists(), (kept, out["items"]))
 
 

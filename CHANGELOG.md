@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.30.0 (2026-12-12)
+
+- Narrow a cleanup to one discovered output directory with `--exact-path`. Swift packages can now give up idle compiled module and SDK caches without removing products or checkouts.
+- Discover deeper scratch repositories. Keep broken worktrees and release-bearing coordinator targets, and take additional producer, Cargo artifact and package locks.
+- Skip offloaded job links in local pressure sweeps, count repeated holds without retrying unchanged refusals, and report only jobs that changed as done.
+- Leave small Cargo registries warm. Incomplete automatic passes retry after the usual ten-minute cooldown instead of waiting an hour.
+- Report incomplete job scans, compression timeouts and unvisited files even in the final batch.
+- Bound mixed deduplication with separate discovery and file cursors. Require exclusive native clones, compatible metadata and identity-checked temporary files.
+
 ## 0.29.3 (2026-12-12)
 
 - Preserve a reclaimable emergency candidate when a later archive pass keeps the same path. The preview counts the bytes once and retains each decision.

@@ -222,7 +222,7 @@ class ExpandedReclaimRules(ScratchHome):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def test_swift_build_cloudflare_opennext_output_reclaimed_when_ignored_and_idle(self):
+    def test_swift_parent_stays_while_ignored_idle_web_outputs_are_reclaimed(self):
         swift_repo = self.clone("swift-pkg", ignored=(".build/",), tracked={"Package.swift": "// swift\n"})
         self.put(swift_repo, ".build/debug/App", b"bin")
         self.age(swift_repo, 3)
@@ -234,8 +234,8 @@ class ExpandedReclaimRules(ScratchHome):
         self.age(web_repo, 3)
 
         out = self.cli("clean", "--only", "project-dependencies")
-        self.assertEqual(out["summary"]["done"], 4, out)
-        self.assertFalse((swift_repo / ".build").exists())
+        self.assertEqual(out["summary"]["done"], 3, out)
+        self.assertTrue((swift_repo / ".build/debug/App").exists())
         self.assertFalse((web_repo / ".cloudflare").exists())
         self.assertFalse((web_repo / ".open-next").exists())
         self.assertFalse((web_repo / ".output").exists())

@@ -184,8 +184,12 @@ def cmd_clean(args) -> dict:
         policy["cleanAtPercent"] = args.clean_at_percent
     if getattr(args, "clean_to_percent", None) is not None:
         policy["cleanToPercent"] = args.clean_to_percent
+    exact = getattr(args, "exact_path", None)
+    if exact is not None and getattr(args, "trim_vm", False):
+        raise host.HostError("--exact-path cannot be combined with --trim-vm")
     out = clean.clean_pass(args.dry_run, args.deep, only, report=not args.no_report, policy=policy,
-                           escalate=False if getattr(args, "no_escalate", False) else None, steady=bool(getattr(args, "steady", False)))
+                           escalate=False if getattr(args, "no_escalate", False) else None, steady=bool(getattr(args, "steady", False)),
+                           **({"exact_path": exact} if exact is not None else {}))
     if getattr(args, "trim_vm", False):   # the guided VM steps run only when asked for, and only for a VM that was stopped
         if args.dry_run:
             out["vmTrim"] = clean.clean_vm_trim(True)
@@ -469,6 +473,7 @@ def parser() -> argparse.ArgumentParser:
     tidy.add_argument("--dry-run", action="store_true", help="plan, size and report; remove nothing")
     tidy.add_argument("--deep", action="store_true", help="also the deep tier (Go module cache, unused Docker images)")
     tidy.add_argument("--only", action="append", metavar="NAMES", help="comma-separated targets: " + ",".join(clean.CLEAN_NAMES))
+    tidy.add_argument("--exact-path", metavar="ABSOLUTE_PATH", help="narrow one --only output rule to one discovered directory; never its parent or siblings")
     tidy.add_argument("--no-report", action="store_true", help="skip the models/browsers/disk-image report")
     tidy.add_argument("--clean-at-percent", "--high-watermark", type=float, help="high-water trigger percent (default 75)")
     tidy.add_argument("--clean-to-percent", "--low-watermark", type=float, help="stop at this measured occupancy (default 60)")

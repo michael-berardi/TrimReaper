@@ -435,8 +435,18 @@ receipts, a last look with fresh probes) and keep a folder at the first proof th
   a manifest beside the others, no release artifact in `dist`). The job's own status decides: finished (`done`, `failed`,
   `cancelled`) and an hour quiet, or `parked`/`blocked` with no job activity, no project change and no output change for
   24 hours. Everything else, an unknown job and a command that fails keep it (`job-status-unknown`). In a git checkout git
-  must ignore the folder and track nothing in it. A checkout whose git link is broken (its repository is gone) falls back
-  to the name and manifest proofs alone. A process holding anything in the project keeps it.
+  must ignore the folder and track nothing in it. Broken Git links keep the output. Whole Cargo targets with a release
+  profile or release artifact stay. A process holding anything in the project keeps it.
+- **`swift-module-caches`.** A tracked `Package.swift`, a tagged `.build` with its own lock, clean pushed Git state,
+  ignored and untracked cache, no active Swift or Xcode producer and at least 24 hours without a change are all required.
+  Only compiled SDK modules, stat caches and their known metadata below `.build/out` qualify. Unknown files, links,
+  other owners and incomplete walks keep the cache. Both `.build` and `.build-*` stay out of ordinary output and
+  tagged-cache cleanup. A descriptor-relative preflight checks the complete set of approved names and file identities
+  before the first unlink. Each directory and member is checked again during removal. Build products, package checkouts
+  and build databases stay.
+- **`--exact-path`.** A restriction on normal discovery, never an ownership claim. Only one supported directory rule is
+  allowed. The absolute path must have no aliases and stay on the home volume. The device, inode and change time are
+  checked again under producer locks. A repository must still be clean and pushed even on a later rung.
 - **`release-scratch`.** A release worktree's `src-tauri/target` goes only when the worktree's HEAD is an ancestor of
   `origin/main` (else `origin/master`; neither keeps it), git ignores the target and tracks nothing in it, and Cargo wrote
   it. `unz` folders, and staged `out*` folders other than the newest two across all release folders, go after an hour

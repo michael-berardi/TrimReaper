@@ -50,6 +50,8 @@ class Home(unittest.TestCase):
         # The clean pass never reaches this machine's tools, caches or disk level from a test: none by default, fakes per test.
         for patch in (mock.patch.object(clean, "CLEAN_TOOLS", ()), mock.patch.object(clean, "CLEAN_FOLDERS", ()),
                       # nor this machine's shared and per-user temp/cache folders (a tick scanned the real /var/folders and failed on macOS-owned EPERM folders)
+                      # Session leftovers have their own host roots independent of HOME and clean_temp_roots.
+                      mock.patch.object(clean, "clean_leftover_roots", lambda: []),
                       mock.patch.object(clean, "clean_temp_roots", lambda hours=None: []),
                       mock.patch.object(clean, "clean_darwin_cache_dir", lambda: None),
                       mock.patch.object(clean, "clean_swap_report", lambda errors: None),

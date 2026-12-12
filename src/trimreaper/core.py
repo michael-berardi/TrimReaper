@@ -5627,7 +5627,9 @@ def reap_cargo_locks(target: str) -> list[Path]:
                 if info.st_dev != device:
                     raise ReapRefused("cargo-lock-crosses-device")
                 childpath = path / entry.name
-                if depth in (1, 2) and entry.name in (".cargo-lock", ".cargo-build-lock") and stat.S_ISREG(info.st_mode):
+                if entry.name in (".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"):
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+                        raise ReapRefused("cargo-lock-unsafe:" + entry.name)
                     found.append(childpath)
                 elif depth < 2 and stat.S_ISDIR(info.st_mode):
                     child = os.open(entry.name, REAP_DIR_FLAGS, dir_fd=fd)
@@ -5884,7 +5886,8 @@ def reap_cache_worktree_items(job: dict, subdir: str, deadline: float | None = N
     return items, partial
 
 
-def reap_job_items(job: dict, clones: list, audit_dirs: bool = True, deadline: float | None = None) -> tuple[list[dict], list[str]]:
+def reap_job_items(job: dict, clones: list, audit_dirs: bool = True, deadline: float | None = None, *,
+                   include_offloaded: bool = True) -> tuple[list[dict], list[str]]:
     """Everything a job left behind that the reaper could remove, as items. Names only. Whole clones come last."""
     items, notes, clone_items = [], [], []
     for root, how in reap_job_roots(job, clones):
@@ -5916,7 +5919,7 @@ def reap_job_items(job: dict, clones: list, audit_dirs: bool = True, deadline: f
                         item["hasDerived"] = True  # the folder itself is judged after what it holds
                     items.extend(derived)
                     items.append({**item, "retention": reap_item_retention(item)})
-                elif not reap_protected(entry.name) and entry.is_symlink():
+                elif include_offloaded and not reap_protected(entry.name) and entry.is_symlink():
                     # Offloaded to the overflow volume: the same folder under the same rules, reached through its link. Before
                     # 0.18.2 such folders were never listed, so they never expired and the overflow volume only grew.
                     link = os.path.join(reap_canon(cache), entry.name)
@@ -6780,6 +6783,30 @@ def reap_acl_denies(path: str, seconds: float = 10) -> str | None:
     return None
 
 
+def reap_check_members(fd: int, rel: str, approved: dict, *, recursive: bool) -> list[str]:
+    """Check the entire allowlisted tree before the first unlink, then each opened directory again during removal."""
+    info = os.fstat(fd)
+    if approved["stamps"].get(rel) != reap_scratch_entry(info) or stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
+        raise ReapRefused("approved-directory-changed:" + (rel or "."))
+    names = os.listdir(fd)
+    if set(names) != approved["children"].get(rel):
+        raise ReapRefused("approved-members-changed:" + (rel or "."))
+    for name in names:
+        sub = f"{rel}/{name}" if rel else name
+        if reap_protected(name) or reap_is_git(name):
+            raise ReapRefused("unapproved-member:" + sub)
+        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if approved["stamps"].get(sub) != reap_scratch_entry(entry):
+            raise ReapRefused("approved-member-changed:" + sub)
+        if recursive and stat.S_ISDIR(entry.st_mode):
+            child = os.open(name, REAP_DIR_FLAGS, dir_fd=fd)
+            try:
+                reap_check_members(child, sub, approved, recursive=True)
+            finally:
+                os.close(child)
+    return names
+
+
 def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, allow_git: bool, templates: frozenset = frozenset(), base: str = "",
                          protected_ok: bool = False, expiring_evidence: bool = False, scratch_saved: dict | None = None) -> None:
     """Unlink everything below an open directory. A protected name (or `.git`, unless allowed) that appeared after the final
@@ -6797,9 +6824,13 @@ def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, a
             raise ReapRefused("scratch-preserving-marker-appeared:" + (rel or "."))
     if info.st_uid != os.getuid():
         raise ReapRefused(f"foreign-owner:{rel or '.'}")
-    if stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
-        os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)  # a read-only directory blocks unlinking its own entries
-    names = os.listdir(fd)
+    approved = tally.get("approved")
+    if approved is not None:
+        names = reap_check_members(fd, rel, approved, recursive=False)
+    else:
+        if stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
+            os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)  # a read-only directory blocks unlinking its own entries
+        names = os.listdir(fd)
     if expiring_evidence:
         if any(marked_evidence_keep(n) for n in names):
             raise ReapRefused("marked-evidence-kept-record-appeared:" + (rel or "."))
@@ -6838,6 +6869,8 @@ def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, a
         if reap_is_git(name) and not allow_git and not reap_git_scoped(sub):
             raise ReapRefused(f"nested-git-appeared:{sub}")
         entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if approved is not None and approved["stamps"].get(sub) != reap_scratch_entry(entry):
+            raise ReapRefused("approved-member-changed:" + sub)
         if stat.S_ISDIR(entry.st_mode):
             if entry.st_dev != dev:
                 raise ReapRefused(f"mountpoint:{sub}")
@@ -6870,6 +6903,8 @@ def reap_remove_tree(fence: list[tuple[str, int, int]], tally: dict, allow_git: 
             raise ReapRefused("identity-changed")
         try:
             reap_expect(fd, dev, ino, "identity-changed")
+            if tally.get("approved") is not None:
+                reap_check_members(fd, "", tally["approved"], recursive=True)
             reap_empty_directory(fd, dev, 1, "", tally, allow_git, templates, base, protected_ok, expiring_evidence, scratch_saved)
         finally:
             os.close(fd)
@@ -6883,10 +6918,13 @@ def reap_remove_tree(fence: list[tuple[str, int, int]], tally: dict, allow_git: 
 
 
 def reap_remove_and_verify(fence: list, path: str, before: list[dict], result: dict, allow_git: bool, templates: frozenset = frozenset(),
-                           protected_ok: bool = False, expiring_evidence: bool = False, scratch_saved: dict | None = None) -> None:
+                           protected_ok: bool = False, expiring_evidence: bool = False, scratch_saved: dict | None = None,
+                           *, approved: dict | None = None) -> None:
     """Remove the item and, however the removal ends (done, stopped, OSError or anything else), re-take the preserved
     identities. A difference is `preserved-state-changed`, the removal's own cause stays with it, and the sweep stops."""
     checks, tally, cause = result["checks"], {"removed": 0}, "removal-interrupted"
+    if approved is not None:
+        tally["approved"] = approved
     try:
         if templates or protected_ok or expiring_evidence or scratch_saved is not None:
             reap_remove_tree(fence, tally, allow_git, templates, path, protected_ok, expiring_evidence, scratch_saved)
