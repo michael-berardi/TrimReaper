@@ -7171,6 +7171,51 @@ def reap_busy_snapshot(fd: int) -> str:
         return fallback
 
 
+def reap_deletion_lease(root: Path, deadline: float) -> int:
+    """All embeddings use this per-home kernel lock, never another host's handoff journal."""
+    dfd = os.open(root, REAP_ROOT_FLAGS)
+    try:
+        for name in (".local", "state", "trimreaper", "cleanup"):
+            try:
+                os.mkdir(name, 0o700, dir_fd=dfd)
+            except FileExistsError:
+                pass
+            child = os.open(name, REAP_DIR_FLAGS, dir_fd=dfd)
+            os.close(dfd)
+            dfd = child
+            info = os.fstat(dfd)
+            if (info.st_uid != os.getuid() or info.st_mode & 0o022
+                    or (name == "cleanup" and stat.S_IMODE(info.st_mode) != 0o700)):
+                raise ReapRefused("cleanup-owner-unavailable:unsafe-deletion-directory")
+        fd = os.open("deletion.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                     0o600, dir_fd=dfd)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600):
+                raise ReapRefused("cleanup-owner-unavailable:unsafe-deletion-lock")
+            pause = REAP_LOCK_BACKOFF_START
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise ReapRefused("cleanup-owner-busy:another deletion pass is active; retry after it finishes")
+                    time.sleep(min(remaining, pause))
+                    pause = min(pause * 2, REAP_LOCK_BACKOFF_MAX)
+            current = os.stat("deletion.lock", dir_fd=dfd, follow_symlinks=False)
+            if not os.path.samestat(info, current) or current.st_nlink != 1 or stat.S_IMODE(current.st_mode) != 0o600:
+                raise ReapRefused("cleanup-owner-unavailable:deletion-lock-replaced")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    finally:
+        os.close(dfd)
+
+
 @contextmanager
 def reap_cleanup_owner(scope: str, acknowledge: dict | None = None, inspect: bool = False, expected: str | None = None, wait: float = 0, preview: bool = False):
     """One deleting worker per artifact home, across jobs, releases, ticks and state directories.
@@ -7201,7 +7246,7 @@ def reap_cleanup_owner(scope: str, acknowledge: dict | None = None, inspect: boo
             raise ReapRefused("cleanup-owner-stale:read-the-current-handoff-before-retrying")
         yield {"phase": "active", "expectedRun": held["run"], "handoff": {k: v for k, v in held.items() if not k.startswith("_")}} if inspect else held
         return
-    fd, entered = None, False
+    fd, deletion_fd, entered = None, None, False
     try:
         dfd = os.open(root, REAP_ROOT_FLAGS)
         try:
@@ -7360,6 +7405,10 @@ def reap_cleanup_owner(scope: str, acknowledge: dict | None = None, inspect: boo
                 note("acknowledged", "notes and receipts reviewed; unresolved paths preserved; fresh deletion gates still required")
                 yield owner
                 return
+            # Status, acknowledgment and journal maintenance are local. Only a deleting owner
+            # needs both leases; acquire before writing started, retain through the final note.
+            if expected is None:
+                deletion_fd = reap_deletion_lease(root, deadline)
             note("started", "in-progress")  # durable before any artifact can be touched
             owner.update(_fd=fd, _dirfd=dfd, _note=note)
             outcome = "returned; inspect per-item receipts for deleted, retained and unresolved paths"
@@ -7383,6 +7432,8 @@ def reap_cleanup_owner(scope: str, acknowledge: dict | None = None, inspect: boo
             raise  # sweep errors are not lock-availability errors
         raise ReapRefused("cleanup-owner-unavailable:" + reap_named(error)) from error
     finally:
+        if deletion_fd is not None:
+            os.close(deletion_fd)
         if fd is not None:
             os.close(fd)  # releases flock; never unlink the shared lock
 
