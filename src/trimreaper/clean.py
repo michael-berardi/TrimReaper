@@ -718,6 +718,7 @@ def clean_worktree_gates(entry: dict, idle_days: float, table: dict | None, arch
     # successor and nobody awaiting them, is finished work: it waits CLEAN_PROJECT_JOB_IDLE_HOURS of quiet instead of
     # worktreeIdleDays (every other gate below still holds). Ancestor names never shorten a wait; an unknown or live job keeps
     # the full window.
+    checked = now()
     idle = clean_idle_days(path, entry["gitdir"], fresh=table is None)  # table None: the removal's fresh recheck
     limit = idle_days
     own_ids = reap_job_ids(os.path.basename(path))
@@ -730,8 +731,13 @@ def clean_worktree_gates(entry: dict, idle_days: float, table: dict | None, arch
         limit = min(idle_days, CLEAN_PROJECT_JOB_IDLE_HOURS / 24)
         if clean_jobs_concluded(own_ids):
             limit = min(limit, REAP_SETTLE_SECONDS / 86400)  # concluded work: only a short quiet check, no hours-long wait (0.24.0)
+    entry["worktreeQuietHours"] = limit * 24
     if idle < limit:
-        raise ReapRefused(f"recent:{idle:.1f}d-of-{limit:g}d")
+        entry.update(quietGate="worktree", quietUntil=checked + (limit - idle) * 86400)
+        elapsed = f"{idle:.1f}"
+        if float(elapsed) >= limit or (idle > 0 and float(elapsed) == 0):
+            elapsed = f"{int(idle * 10000) / 10000:g}"
+        raise ReapRefused(f"recent:{elapsed}d-of-{limit:g}d")
     clean_job_claims(path)
     unsaved = []
     def unsaved_work(refusal: ReapRefused, kinds: tuple) -> None:
@@ -870,6 +876,14 @@ CLEAN_TEMP_ESCALATED_HOURS = 6   # from the first rung up
 # process makes the next import fail with ENOENT. It regenerates on demand and stays small, so it is never a candidate.
 CLEAN_TEMP_SYSTEM = re.compile(r"(?i)^(?:\.|com\.apple\.|TemporaryItems$|.*\.(?:sock|socket|pid|lock)$|launchd|tmux-|ssh-|powerlog|"
                                r"CoreSimulator|xcrun_db|KSOutOfProcessFetcher|jiti$)")
+CLEAN_DARWIN_TEMP_PATTERN = re.compile(r"^/private/var/folders/[a-z0-9]{2}/[a-z0-9_+-]+/T$")
+
+
+def clean_system_temp_entry(root: str, depth: int, name: str) -> bool:
+    """Only under a known temp root. Darwin also reserves T/<service>/TemporaryItems."""
+    if depth == 0:
+        return bool(CLEAN_TEMP_SYSTEM.match(name))
+    return depth == 1 and reap_fold(name) == "temporaryitems" and bool(CLEAN_DARWIN_TEMP_PATTERN.fullmatch(root))
 
 
 def clean_temp_roots(hours: dict | None = None) -> list[tuple[str, int]]:
@@ -990,21 +1004,23 @@ def clean_tree_walk(path: str, floor: float, strict: bool = False) -> tuple:
     return ("idle", newest, reap_acl_denies(path))
 
 
-def clean_stale_tree(path: str, hours: int = 6, fresh: bool = True, strict: bool = False) -> None:
+def clean_stale_tree(path: str, hours: float = 6, fresh: bool = True, strict: bool = False, output: dict | None = None) -> None:
     """Every entry must be `hours` idle; bounded metadata-only walk, never follow links. A tree holding an entry whose ACL denies
     delete is kept and named (`filesystem-protected-acl:<entry>`): it cannot be removed, and trying every pass only fills the receipts.
-    A planning pass walks each tree once however many rungs it climbs (`fresh`, the removal's own last look, always walks again)."""
+    A planning pass reuses a completed walk. The removal's own last look (`fresh`) always walks again."""
     key = ("tree", path, strict) if strict else ("tree", path)
-    known = None if fresh else clean_memo_get(key)
-    if known is not None and (known[1][0] != "recent" or hours >= known[0]):
-        found = known[1]  # a walk that stopped at a change newer than `known[0]` hours answers every window at least that long
-    else:
+    found = None if fresh else clean_memo_get(key)
+    # An early exit proves only that one entry was recent. Once it ages out (or the window
+    # shortens past it), restart the walk: the unseen remainder can still forbid removal.
+    if found is None or (found[0] == "recent" and found[1] <= now() - hours * 3600):
         found = clean_tree_walk(path, hours, True) if strict else clean_tree_walk(path, hours)
         if not fresh:
-            clean_memo_put(key, [hours, found])
+            clean_memo_put(key, found)
     if found[0] == "refused":
         raise ReapRefused(found[1])
     if found[0] == "recent" or found[1] > now() - hours * 3600:
+        if output is not None:
+            output.update(quietGate="output", quietNotBefore=found[1] + hours * 3600)
         raise ReapRefused(f"recent:less-than-{hours}h")
     if found[2]:
         raise ReapRefused("filesystem-protected-acl:" + found[2][:80])
@@ -1116,7 +1132,7 @@ def clean_detached_rust_targets(errors: list) -> list[tuple[str, str]]:
             for entry in entries:
                 if entry.name in CLEAN_TAGGED_SKIP or reap_protected(entry.name):
                     continue
-                if folder == root and root in temps and CLEAN_TEMP_SYSTEM.match(entry.name):
+                if root in temps and clean_system_temp_entry(root, depth, entry.name):
                     continue
                 if clean_directory(entry, "rust-build-output", errors):
                     stack.append((entry.path, depth + 1))
@@ -1294,7 +1310,7 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
             if any(e.name == ".git" and not e.is_symlink() for e in entries):
                 in_repo, repo = True, folder
             for entry in entries:
-                if not clean_directory(entry, label, errors) or reap_protected(entry.name):
+                if reap_protected(entry.name) or not clean_directory(entry, label, errors):
                     continue
                 if entry.name in wanted or (".build" in wanted and entry.name.startswith(".build-")):
                     if in_repo:
@@ -1302,7 +1318,8 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
                     continue
                 if entry.name == "target":
                     continue
-                if entry.name in CLEAN_RUST_SCAN_SKIP or (folder in homes and entry.name in CLEAN_RUST_SCAN_TOOL_CACHES):
+                if entry.name in CLEAN_RUST_SCAN_SKIP or (in_repo and clean_shipped_part(entry.name)) \
+                        or (folder in homes and entry.name in CLEAN_RUST_SCAN_TOOL_CACHES):
                     continue
                 # Outside a repository only the first few levels are searched for repositories: a target lives in a repository.
                 if in_repo or depth < CLEAN_RUST_SCAN_REPO_SEARCH_DEPTH:
@@ -1388,7 +1405,7 @@ def clean_job_outputs(errors: list, outputs: dict) -> list[tuple[str, str]]:
             if manifests is not None:
                 if repo and (not manifests or any(os.path.isfile(os.path.join(folder, m)) for m in manifests)):
                     found.append((entry.path, repo))
-            elif entry.name not in CLEAN_JOB_OUTPUT_SKIP:
+            elif entry.name not in CLEAN_JOB_OUTPUT_SKIP and not clean_shipped_part(entry.name):
                 stack.append((entry.path, depth + 1, repo))
     found.sort()
     clean_memo_put(key, found)
@@ -1488,14 +1505,14 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
             for entry in entries:
                 if entry.name in CLEAN_TAGGED_SKIP or reap_protected(entry.name):
                     continue
+                if root in temps and clean_system_temp_entry(root, depth, entry.name):
+                    continue   # skip by name before any metadata probe of a system-managed entry
                 if folder == root and root in temps and not os.path.lexists(entry.path):
                     continue  # a shared temp root churns: an entry its owner removed since the listing is gone, not refused
                 if not clean_directory(entry, "tagged-caches", errors):
                     continue
                 if in_home and entry.name in CLEAN_RUST_SCAN_SKIP:
                     continue
-                if folder == root and root in temps and CLEAN_TEMP_SYSTEM.match(entry.name):
-                    continue   # what the system or a running app manages in the temp folder is never a candidate
                 if folder == root and entry.name in CLEAN_RUST_SCAN_TOOL_CACHES and in_home:
                     continue
                 stack.append((entry.path, depth + 1))
@@ -1580,8 +1597,11 @@ def clean_tagged_identity(path: str, root: str) -> None:
         raise ReapRefused("scratch-task-folder")
     if any(reap_fold(part) in EVIDENCE_KEEP_DIRS for part in Path(path).parts):
         raise ReapRefused("evidence-folder")
-    if parent in clean_tagged_temp_roots() and CLEAN_TEMP_SYSTEM.match(os.path.basename(path)):
-        raise ReapRefused("system-temp-entry")
+    for temp in clean_tagged_temp_roots():
+        if reap_inside(path, temp):
+            parts = os.path.relpath(path, temp).split(os.sep)
+            if any(clean_system_temp_entry(temp, i, part) for i, part in enumerate(parts[:2])):
+                raise ReapRefused("system-temp-entry")
     if clean_tagged_cargo_target(path):
         raise ReapRefused("cargo-target:left-to-rust-build-output")
 
@@ -1647,6 +1667,8 @@ def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
     path, repo = entry["path"], entry["repo"]
     if path == repo or not reap_inside(path, repo):
         raise ReapRefused("outside-repository")
+    if clean_regen_shipped(path, repo):
+        raise ReapRefused("vendored-path")
     proof = tuple(entry.get("proof") or CLEAN_OUTPUT_PROOF)
     def static():  # nothing here depends on how long the project has been quiet, so one pass proves it once
         clean_folder_gates(path)
@@ -1707,14 +1729,22 @@ def clean_repo_idle_hours(repo: str, fresh: bool) -> float:
     return clean_idle_days(repo, gitdir, fresh=fresh) * 24
 
 
+def clean_check_repo_idle(entry: dict, limit: float, fresh: bool) -> None:
+    checked = now()
+    idle = clean_repo_idle_hours(entry["repo"], fresh)
+    if idle < limit:
+        entry.update(quietGate="repository", quietUntil=checked + (limit - idle) * 3600)
+        # Do not round a still-active repository up to the eligibility threshold.
+        elapsed = int(idle * 1000) / 1000
+        raise ReapRefused(f"recent:{elapsed:g}h-of-{limit}h")
+
+
 def clean_project_gates(entry: dict, table: dict | None) -> None:
     """Dependency output additionally waits for the existing project idle policy."""
     if "idleHours" not in entry:
         raise ReapRefused("project-idle-policy-unproved")
     limit = clean_repository_output_gates(entry, table)
-    idle = clean_repo_idle_hours(entry["repo"], table is None)
-    if idle < limit:
-        raise ReapRefused(f"recent:{idle:.0f}h-of-{limit}h")
+    clean_check_repo_idle(entry, limit, table is None)
 
 
 CLEAN_REGEN_SCOPED = ("rust-build-output", "project-dependencies")
@@ -1750,7 +1780,7 @@ def clean_scratch_debris_gates(entry: dict, table: dict | None) -> None:
         # folders because one note elsewhere in the folder had changed that day. It needs only that no live job claims the folder,
         # nothing holds it (above), and the output itself has been quiet CLEAN_REGEN_QUIET_HOURS; the git proofs still run after.
         clean_tagged_live_job(scope)
-        clean_stale_tree(path, entry.get("regenQuietHours", CLEAN_REGEN_QUIET_HOURS), fresh=table is None, strict=True)
+        clean_stale_tree(path, entry.get("regenQuietHours", CLEAN_REGEN_QUIET_HOURS), fresh=table is None, strict=True, output=entry)
         return
     proof = reap_scratch_idle_proof(scope)
     if not proof["idle"]:
@@ -1941,13 +1971,17 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
                 raise ReapRefused("not-a-cargo-target")
             clean_tagged_live_job(target)
             clean_rust_busy_gate(entry)
-            clean_stale_tree(path, entry.get("idleHours", CLEAN_POLICY["taggedCacheIdleHours"]), fresh=table is None, strict=True)
+            if table is not None:
+                reap_holders(target, target, table)  # a new holder outranks an archive-only wait in the preview
+            clean_stale_tree(path, entry.get("idleHours", CLEAN_POLICY["taggedCacheIdleHours"]), fresh=table is None, strict=True, output=entry)
             if entry.get("checkReleaseLike"):
                 found = clean_release_like(path)
                 if found:
                     raise ReapRefused("release-artifact:" + found)
             clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
             clean_once(("folder", target), lambda: clean_folder_gates(target), table is None)
+            if table is not None:
+                return  # already checked this snapshot; the fresh probe below stays last on removal
         else:
             clean_repository_output_gates(entry, table)
             if entry.get("checkReleaseLike"):
@@ -1955,9 +1989,7 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
                 if found:
                     raise ReapRefused("release-artifact:" + found)
             if not entry.get("scratchTarget") and "clean" not in (entry.get("proof") or CLEAN_OUTPUT_PROOF) and entry.get("idleHours"):  # a dirty or stashed repo: only an idle one
-                idle = clean_repo_idle_hours(entry["repo"], table is None)
-                if idle < entry["idleHours"]:
-                    raise ReapRefused(f"recent:{idle:.0f}h-of-{entry['idleHours']}h")
+                clean_check_repo_idle(entry, entry["idleHours"], table is None)
             clean_rust_busy_gate(entry)
             clean_once(("folder", entry["target"]), lambda: clean_folder_gates(entry["target"]), table is None)
     elif kind in ("dev-tool-caches", "darwin-user-caches"):
@@ -2086,6 +2118,8 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 errors.append({"clean": "agent-leftovers", "path": clean_tilde(root), "error": clean_os_refusal(error)})
                 continue
             for child in clean_scan(root, "agent-leftovers", errors):
+                if not sessions and CLEAN_TEMP_SYSTEM.match(child.name):
+                    continue
                 matches = sessions or bool(re.fullmatch(r"(?:.+-verify-.+|ultraterm-release\..+|.*-rust-target.*)", child.name))
                 if not sessions and CLEAN_TEMP_BUILD.match(child.name):
                     continue   # temp-build-caches' own, with its one-hour window
@@ -2100,8 +2134,8 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
             file_cutoff = now() - file_hours * 3600
             root_files = []
             for child in clean_scan(root, "agent-leftovers", errors):
-                if child.path in seen or os.path.realpath(child.path) == sessions_root or CLEAN_TEMP_SYSTEM.match(child.name) \
-                        or reap_protected(child.name):
+                if child.path in seen or CLEAN_TEMP_SYSTEM.match(child.name) or reap_protected(child.name) \
+                        or os.path.realpath(child.path) == sessions_root:
                     continue
                 if child.name == "node-compile-cache" or CLEAN_TEMP_BUILD.match(child.name):
                     continue   # temp-build-caches' own, with its one-hour window
@@ -2613,6 +2647,8 @@ def clean_coord_gates(entry: dict, table: dict | None) -> None:
     rel = os.path.relpath(path, job_dir).split(os.sep)
     if any(part.lower() in CLEAN_COORD_NEVER or reap_protected(part) for part in rel):
         raise ReapRefused("protected-ancestor")
+    if clean_regen_shipped(path, job_dir):
+        raise ReapRefused("vendored-path")
     why = clean_coord_regenerable(path)
     if why:
         raise ReapRefused(why)
@@ -2665,7 +2701,7 @@ def clean_coord_entries(errors: list, settings: dict, add) -> None:
                     errors.append({"clean": "coordinator-outputs", "error": f"discovery-incomplete: more than {CLEAN_COORD_ENTRIES} entries"})
                     return
                 for entry in entries:
-                    if reap_protected(entry.name) or entry.name.lower() in CLEAN_COORD_NEVER or entry.is_symlink() \
+                    if reap_protected(entry.name) or entry.name.lower() in CLEAN_COORD_NEVER or clean_shipped_part(entry.name) or entry.is_symlink() \
                             or not clean_directory(entry, "coordinator-outputs", errors):
                         continue
                     if CLEAN_COORD_OUTPUT.match(entry.name):
@@ -2777,6 +2813,10 @@ def clean_temp_build_entries(errors: list, add) -> None:
     seen = set()
     for root, _ in clean_temp_roots():
         for child in clean_scan(root, "temp-build-caches", errors):
+            # The temp root also contains macOS-owned directories that deny even lstat.
+            # Only these names belong to this rule. Errors on them still fail discovery.
+            if CLEAN_TEMP_SYSTEM.match(child.name) or (child.name != "node-compile-cache" and not CLEAN_TEMP_BUILD.match(child.name)):
+                continue
             if child.path in seen or reap_protected(child.name) or not clean_directory(child, "temp-build-caches", errors):
                 continue
             seen.add(child.path)
@@ -2784,7 +2824,7 @@ def clean_temp_build_entries(errors: list, add) -> None:
                 if child.stat(follow_symlinks=False).st_uid != os.getuid():
                     continue
             except OSError as error:
-                errors.append({"clean": "temp-build-caches", "path": clean_tilde(child.path), "error": clean_os_refusal(error)})
+                clean_error_once(errors, {"clean": "temp-build-caches", "path": clean_tilde(child.path), "error": clean_os_refusal(error)})
                 continue
             if child.name == "node-compile-cache":
                 for version in clean_scan(child.path, "temp-build-caches", errors):
@@ -2850,6 +2890,11 @@ def clean_regen_cargo(target: str) -> list[str]:
     return found
 
 
+def clean_shipped_part(name: str) -> bool:
+    folded = reap_fold(name)
+    return folded.endswith(REAP_BUNDLE_SUFFIXES) or folded == "contents" or folded in REAP_VENDORED_NAMES
+
+
 def clean_regen_shipped(path: str, root: str | None = None) -> str | None:
     """The path component that makes this a shipped copy rather than build output: a macOS bundle (`.app`, `.framework`, …), its
     `Contents` folder, or a vendored tree. Everything below one of those is shipped, not built here (core's REAP_BUNDLE_SUFFIXES rule),
@@ -2863,9 +2908,8 @@ def clean_regen_shipped(path: str, root: str | None = None) -> str | None:
         except ValueError:   # outside the root being swept there is no narrower path to read than the absolute one
             pass
     for part in parts:
-        folded = reap_fold(part)
-        if folded.endswith(REAP_BUNDLE_SUFFIXES) or folded == "contents" or folded in REAP_VENDORED_NAMES:
-            return folded
+        if clean_shipped_part(part):
+            return reap_fold(part)
     return None
 
 
@@ -2886,9 +2930,8 @@ def clean_regen_find(top: str, errors: list) -> list[tuple[str, str]]:
             break
         for entry in entries:
             name = entry.name
-            folded = reap_fold(name)
-            if reap_protected(name) or reap_is_git(name) or folded in REAP_VENDORED_NAMES or folded.endswith(REAP_BUNDLE_SUFFIXES) \
-                    or folded == "contents" or entry.is_symlink() or not clean_directory(entry, "regenerable-output", errors):
+            if reap_protected(name) or reap_is_git(name) or clean_shipped_part(name) \
+                    or entry.is_symlink() or not clean_directory(entry, "regenerable-output", errors):
                 continue
             if name == "target":
                 found += [(path, "target") for path in clean_regen_cargo(entry.path)]
@@ -4004,7 +4047,8 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
     spec = rung["job"]
     days = max(1, -(-int(spec["hours"]) // 24))
     windows = {"evidenceExpiryDays": days, **({"cloneExpiryDays": days} if spec["clones"] else {})}
-    out = {"jobs": 0, "items": 0, "removedBytes": 0, "candidateBytes": 0, "kept": {}, "errors": [], "incomplete": None, "stopped": None}
+    out = {"jobs": 0, "items": 0, "removedBytes": 0, "candidateBytes": 0, "candidatePaths": {},
+           "kept": {}, "errors": [], "incomplete": None, "stopped": None}
     started = time.monotonic()
     def kept(reason: str, items: int, size: int) -> None:
         found = out["kept"].setdefault(reason.split(":")[0].split(";")[0], {"items": 0, "bytes": 0})
@@ -4086,7 +4130,8 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
                     if result["outcome"] == "deleted":
                         out["removedBytes"] += size
                     elif result["outcome"] == "would-delete":
-                        out["candidateBytes"] += size
+                        if result.get("ownership") != "job-cache-dir-offloaded":
+                            out["candidatePaths"][result["path"]] = size
                     else:
                         kept(result["reason"] or result["outcome"], 1, size)
                 if not dry_run and any(r["outcome"] == "deleted" for r in results):
@@ -4101,6 +4146,8 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
         finally:
             if lock is not None:
                 os.close(lock)
+    if dry_run:
+        out["candidateBytes"] = clean_preview_bytes([], out["candidatePaths"])
     return out
 
 
@@ -4134,6 +4181,38 @@ def clean_entry_key(entry: dict) -> str:
     return entry.get("path") or (entry["name"] + ":" + str(entry.get("command")))
 
 
+def clean_archive_window_reset(previous: dict, entry: dict) -> bool:
+    """The unsaved-work rung restores longer waits. Its age check alone cannot undo an
+    earlier emergency decision. A new safety refusal always supersedes a preview."""
+    if previous["name"] != entry["name"]:
+        return False
+    if entry.get("quietGate") == "output":
+        field = "idleHours" if entry.get("detached") else "regenQuietHours"
+    elif entry.get("quietGate") == "worktree":
+        field = "worktreeQuietHours"
+    else:
+        return False
+    return field in previous and field in entry and previous[field] < entry[field]
+
+
+def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False) -> int:
+    """An eligible job or worktree already includes its output. Count each outermost
+    folder once, without treating a loose-file batch as the entire temp directory."""
+    paths, batches, total = dict(job_paths), {}, 0
+    for entry in entries:
+        if entry["name"] == "overflow-retention" and not include_overflow:
+            continue
+        path = entry.get("path")
+        if entry["kind"] == "temp-file-batch":
+            batches[path] = max(batches.get(path, 0), entry["bytes"])  # overlapping idle windows at one temp root
+        elif path:
+            paths[path] = entry["bytes"]
+        else:
+            total += entry["bytes"]
+    return total + sum(batches.values()) + sum(size for path, size in paths.items()
+                                               if not any(str(p) in paths for p in Path(path).parents))
+
+
 def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, report: bool = True, policy: dict | None = None,
                escalate: bool | None = None, steady: bool = False) -> dict:
     CLEAN_MEMO.data = {}
@@ -4162,9 +4241,11 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     rungs = [CLEAN_STEADY] if steady else clean_ladder(policy, escalate)
     tools = {t["name"] for t in CLEAN_TOOLS} | {f["name"] for f in CLEAN_FOLDERS}
     run_id = uuid.uuid4().hex[:12]
-    merged: dict = {}      # every entry of every rung, the latest verdict per folder
-    reports, attempted, jobs_kept, job_bytes, stopped = [], {}, {}, 0, None
-    candidate_keys, removed_total, current, last_entries, sizes = set(), 0, initial, [], {}
+    merged, decisions, first_eligible = {}, {}, {}  # reporting only, never inputs to clean_act
+    reports, attempted, jobs_kept, stopped = [], {}, {}, None
+    preview, job_paths, preview_bytes = [], {}, 0
+    include_overflow = chosen == {"overflow-retention"}
+    removed_total, current, sizes, last_entries = 0, initial, {}, []
     for position, rung_id in enumerate(rungs):
         if position and not steady and (current["goalMet"] is not False or stopped):
             break  # the goal is reached (or cannot be measured: then nothing is escalated on a guess): the rest of the ladder is not planned
@@ -4199,15 +4280,24 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         clean_tool_thresholds(entries)
         clean_apply_tool_prune_skips(entries)
         entries.sort(key=lambda e: ("keep" in e, -e["bytes"]))
-        found = [e for e in entries if "keep" not in e and clean_entry_key(e) not in candidate_keys]
-        report_rung = {"rung": CLEAN_STEADY if steady else position, "name": rung["name"], "candidates": len(found),
-                       "candidateBytes": sum(e["bytes"] for e in found), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
-        candidate_keys.update(clean_entry_key(e) for e in found)
+        last_entries = entries
+        found = []
         for entry in entries:
             key = clean_entry_key(entry)
-            if key not in merged or merged[key].get("outcome") not in CLEAN_DONE:
-                merged[key] = entry
-        last_entries = entries
+            decision = {k: entry[k] for k in ("name", "keep", "idleHours", "idleDays", "regenQuietHours", "worktreeQuietHours",
+                                               "quietGate", "quietUntil", "quietNotBefore") if k in entry}
+            decisions.setdefault(key, []).append({"rung": rung_id, **decision})
+            if "keep" not in entry and key not in first_eligible:
+                first_eligible[key] = rung_id
+                found.append(entry)
+            if key in attempted:
+                continue  # a real refusal or failure is as definitive as a success
+            previous = merged.get(key)
+            if previous and rung["archive"] and clean_archive_window_reset(previous, entry):
+                continue
+            merged[key] = entry
+        report_rung = {"rung": CLEAN_STEADY if steady else position, "name": rung["name"], "candidates": len(found),
+                       "candidateBytes": sum(e["bytes"] for e in found), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
         free_before = clean_free()
         sweeps = rung["job"] is not None and "finished-jobs" in chosen
         act = not dry_run and (steady or (initial["goalMet"] is not True and current["goalMet"] is not True))
@@ -4216,9 +4306,11 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                 if not steady:
                     current = clean_occupancy(clean_disk(), low)
                 for entry in entries:
-                    if (not steady and current["goalMet"] is True) or "keep" in entry:
+                    key = clean_entry_key(entry)
+                    if (not steady and current["goalMet"] is True) or "keep" in entry or key in attempted:
                         continue
-                    attempted[clean_entry_key(entry)] = entry
+                    attempted[key] = merged[key] = entry
+                    entry["attemptedRung"] = rung_id
                     try:
                         clean_act(entry, run_id, days)
                     except ReapRefused as refusal:
@@ -4253,38 +4345,48 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         elif dry_run and sweeps:
             swept = clean_job_sweep(rung, True, run_id)
             report_rung["jobs"] = {k: swept[k] for k in ("jobs", "items", "candidateBytes", "incomplete")}
-            report_rung["candidateBytes"] += max(0, swept["candidateBytes"] - job_bytes)  # the sweeps are cumulative: this rung adds only the difference
-            job_bytes = max(job_bytes, swept["candidateBytes"])
+            job_paths.update(swept["candidatePaths"])
             errors.extend(swept["errors"])
             jobs_kept = swept["kept"]
+        if dry_run:
+            preview.extend(found)
+            cumulative = clean_preview_bytes(preview, job_paths, include_overflow)
+            report_rung["candidateBytes"] = max(0, cumulative - preview_bytes)
+            preview_bytes = max(preview_bytes, cumulative)
         free_after = clean_free()
         report_rung["freedBytes"] = None if dry_run or None in (free_before, free_after) else free_after - free_before
         removed_total += report_rung["removedBytes"]
         report_rung["goalMet"] = None if steady else (initial["goalMet"] if dry_run else clean_occupancy(clean_disk(), low)["goalMet"])
         reports.append(report_rung)
     if not dry_run and not steady and clean_occupancy(clean_disk(), low)["goalMet"] is not True:
-        sized = [e for e in last_entries if "keep" in e and not e["paths"] and e.get("sizePaths") and not str(e["keep"]).startswith("job-folder")]
+        last_keys = {clean_entry_key(e) for e in last_entries}
+        sized = [e for key, e in merged.items() if key in last_keys and key not in sizes and "keep" in e and e.get("sizePaths")
+                 and not str(e["keep"]).startswith("job-folder")]
         for entry in sized:
             entry["paths"] = entry["sizePaths"]
-        clean_size_all(sized)  # the blockers by bytes: only when the goal is still unmet, and only for the last rung's view
+        clean_size_all(sized)  # size only reported blockers still present on the last rung
         for entry in sized:
             entry["paths"] = []
     dedupe_out = clean_dedupe(chosen, dry_run, policy) if CLEAN_DEDUPE_NAME in chosen and (dry_run or steady or initial["goalMet"] is not True) else None
     compress_out = clean_compress(chosen, dry_run, policy) if CLEAN_COMPRESS_NAME in chosen and not stopped else None
     if not dry_run:
         clean_forget_refusals()
+    for key, entry in merged.items():
+        entry["firstEligibleRung"] = first_eligible.get(key)
+        entry["rungDecisions"] = decisions[key]
     all_entries = sorted(merged.values(), key=lambda e: ("keep" in e, -(e.get("bytes") or 0)))
     after = clean_disk()
     final = clean_occupancy(after, low)
     done = [e for e in all_entries if e.get("outcome") in CLEAN_DONE]
     failed = [e for e in all_entries if e.get("outcome") and e not in done and "keep" not in e]
     candidates = [e for e in all_entries if "keep" not in e]
+    candidate_bytes = clean_preview_bytes(candidates, job_paths, include_overflow) if dry_run else sum(e["bytes"] for e in candidates)
     freed = None if dry_run or not (disk and after) else after["freeBytes"] - disk["freeBytes"]
     out = {"dryRun": dry_run, "deep": deep, "mode": CLEAN_STEADY if steady else ("ladder" if len(rungs) > 1 else "routine"), "disk": disk,
            "cleanAtPercent": high, "cleanToPercent": low,
            "initialOccupancy": initial, "finalOccupancy": final,
            "remainingBytes": final["remainingBytes"], "goalMet": final["goalMet"],
-           "summary": {"candidates": len(candidates), "candidateBytes": sum(e["bytes"] for e in candidates) + job_bytes,
+           "summary": {"candidates": len(candidates), "candidateBytes": candidate_bytes,
                        "kept": len(all_entries) - len(candidates), "done": len(done), "failed": len(failed),
                        "keptReasons": dict(sorted(Counter(e["keep"].split(":")[0] for e in all_entries if "keep" in e).items())),
                        "removedBytes": None if dry_run else removed_total, "freedBytes": freed,

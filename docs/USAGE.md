@@ -59,6 +59,20 @@ zero or negative while other programs write); `summary.removedBytes` is the size
 disagree `summary.freedNote` says so. `rungs` lists what each step of the ladder found and freed, and `topBlockers` names the ten
 reasons that keep the most bytes (`recent`, `dirty`, `protected-leaf`, `job:input-pinned-by` ...), so a pass that frees nothing says why.
 
+Each item records its planning decisions in `rungDecisions`. `firstEligibleRung` is null if no rung accepted it.
+When an action was tried, `attemptedRung` identifies that attempt and the item preserves its result or refusal.
+A longer wait on the archive rung cannot erase an earlier emergency decision. A later safety refusal can still
+block a preview. Every action runs its own checks again.
+
+On a dry run, `summary.candidateBytes` counts an eligible parent folder and its nested output once, including
+finished-job folders. The overflow rule has its own estimate in `byRule` and contributes to the preview total
+only with `--only overflow-retention`. Rule totals can overlap. Shared filesystem blocks can also make actual
+space savings smaller than the estimate.
+
+For a timing refusal, `quietGate` identifies the check. `quietUntil` gives the repository or worktree deadline
+in Unix seconds. An output walk can stop at the first recent change, so `quietNotBefore` gives the earliest
+possible time to retry that check. A later change or another check can keep the folder longer.
+
 ### When the routine rules are not enough: the escalation ladder
 
 The routine rules wait for time (seven days for a worktree, 48 hours for a project). If they cannot reach the low watermark, the pass
@@ -82,6 +96,10 @@ plans every rung. Nothing is escalated when the disk cannot be measured.
 No rung touches a running or starting job's folder, a folder a process uses, `.env*`, `.dev.vars*`, `.wrangler` or `.vercel`, a release
 artifact, a retention marker, another user's files or a primary clone's own source. A window you set to `0` stays off on every rung.
 `cleanEscalate: false` (or `--no-escalate`) keeps the routine rules only.
+
+When the emergency policy is active, rungs 2 through 4 shorten the quiet check for regenerable output in
+scratch and job folders from two hours to 30 minutes. Repository idle checks still apply independently.
+The archive rung keeps its usual waits for unsaved work.
 
 ### The steady pass
 
