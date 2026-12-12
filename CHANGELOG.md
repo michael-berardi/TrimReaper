@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.3 (2026-12-12)
+
+- Preserve a reclaimable emergency candidate when a later archive pass keeps the same path. The preview counts the bytes once and retains each decision.
+- Exclude protected service caches and packaged application dependencies from disposable candidates.
+- Standalone and embedded cleaners keep separate status and recovery journals. A shared lock serializes deletion across both hosts.
+
 ## 0.29.2 (2026-12-10)
 
 - **Restored `dedupe-clones` error handling for unreadable roots while preserving policy errors.**

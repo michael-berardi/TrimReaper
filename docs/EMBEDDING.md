@@ -34,7 +34,12 @@ disables automatic cleaning. The `meta` keys `clean:auto` (measured progress, hy
 clean pass's.
 Supply a stable `event` token that changes only when jobs finish or outputs are released; an unmet goal may retry
 once for each changed token after the cooldown. Never use the current time or ordinary tick events as this token.
-An embedded copy uses the host's single-owner lock; never add a second cleaner.
+Each host keeps its own owner journal. Read-only inspection and acknowledgment of
+that journal do not claim another host's deletion lock. A deleting pass also holds
+a per-home lock at `~/.local/state/trimreaper/cleanup/deletion.lock` until it writes
+the final receipt. The kernel releases the lock on exit. Leave the lock file in
+place. All hosts must use this engine revision for cross-host exclusion. During an
+upgrade, keep older deleting workers quiescent before starting another host.
 
 `clean_auto` runs the ladder when `clean_auto_observe` names a reason, and otherwise the steady pass when `clean_steady_due`. A host
 that runs `clean_auto` in a child process (UltraTerm does) must start that child when either says so, or the steady pass never
