@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.0 (2026-12-12)
+
+- Spend unused `trimreaper audit` time budget in a second refinement pass on the largest roots that hit `time-budget`, drastically reducing unmeasured bytes without increasing the default 30 s budget.
+- Honor `interruptedExpiryDays` in `clean_job_claims` and `clean_coord_gates` so long-interrupted jobs past expiry with no live continuation stop blocking cleanup with `declared-by-unfinished-job` or `job-live:interrupted`.
+- Narrow `com.google.chrome.for.testing.helper` busy processes so a running regular Chrome session no longer blocks cleaning Chrome for Testing caches, and expand generic developer cache coverage (`claude-cli-nodejs`, `.codex/cache` + `.codex/.tmp`, `.npm/_npx`, and `$TMPDIR/tsx-<uid>`).
+- Allow `trimreaper offload` to move finished job folders containing dead unheld Unix domain sockets by skipping sockets cleanly during copy and signature verification (while still refusing live/non-finished sockets, FIFOs, and device nodes).
+
 ## 0.30.0 (2026-12-12)
 
 - Narrow a cleanup to one discovered output directory with `--exact-path`. Swift packages can now give up idle compiled module and SDK caches without removing products or checkouts.

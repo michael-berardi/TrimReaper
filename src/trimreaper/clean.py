@@ -704,6 +704,8 @@ def clean_job_claims(path: str) -> None:
     """No unfinished job declares the folder, a folder inside it, or a folder around it (job add --cwd/--worktree)."""
     with db() as conn:
         for job in rows(conn, "SELECT * FROM jobs WHERE status NOT IN ('done','failed','cancelled')"):
+            if job.get("status") == "interrupted" and reap_continued_interrupted(conn, job) is not None:
+                continue
             for declared in reap_declared_paths(job):
                 if reap_inside(declared, path) or reap_inside(path, declared):
                     raise ReapRefused(f"declared-by-unfinished-job:{job['id']}")
@@ -1164,11 +1166,14 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "mypy", "busy": ("mypy",), "paths": ((".cache", "mypy"),)},
     {"tool": "node-gyp", "busy": ("node-gyp", "npm", "pnpm", "yarn", "bun"), "paths": ((".cache", "node-gyp"), ("Library", "Caches", "node-gyp"))},
     {"tool": "typescript", "busy": ("tsc", "tsserver", "node"), "paths": ((".cache", "typescript"), ("Library", "Caches", "typescript"))},
+    {"tool": "claude-cli", "busy": ("claude",), "paths": (("Library", "Caches", "claude-cli-nodejs"),)},
+    {"tool": "codex-cache", "busy": ("codex",), "paths": ((".codex", "cache"), (".codex", ".tmp"))},
+    {"tool": "npm-npx", "busy": ("npm", "npx"), "paths": ((".npm", "_npx"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
 CLEAN_DARWIN_USER_CACHES = (
     {"name": "clang", "busy": ("clang", "clang++", "swiftc", "swift-frontend", "xcodebuild", "ld")},
-    {"name": "com.google.chrome.for.testing.helper", "busy": ("google chrome for testing", "chrome", "playwright")},
+    {"name": "com.google.chrome.for.testing.helper", "busy": ("google chrome for testing", "chrome-headless-shell", "playwright")},
     {"name": "org.swift.swiftpm", "busy": ("swift", "swift-build", "swift-package", "xcodebuild")},
     {"name": "node-compile-cache", "busy": ("node",)},
 )
@@ -2445,7 +2450,7 @@ CLEAN_RELEASE_OUT = re.compile(r"^out(?:\d+|[-_.].+)?$")
 CLEAN_RELEASE_UNZ = re.compile(r"^unz(?:\d+|[-_.].+)?$")
 CLEAN_RELEASE_OUTS_KEEP = 2           # staged release outputs: the newest this many stay
 CLEAN_RELEASE_QUIET_HOURS = 1
-CLEAN_TEMP_BUILD = re.compile(r"^(?:.+-publish-check\..+|oss-leaks-.+)$")
+CLEAN_TEMP_BUILD = re.compile(r"^(?:.+-publish-check\..+|oss-leaks-.+|tsx-\d+)$")
 CLEAN_TEMP_BUILD_HOURS = 1
 
 
@@ -2810,6 +2815,11 @@ def clean_coord_gates(entry: dict, table: dict | None) -> None:
         quiet = CLEAN_COORD_IDLE_HOURS
     elif status in CLEAN_COORD_FINISHED:
         quiet = CLEAN_COORD_QUIET_HOURS
+    elif status == "interrupted":
+        expiry = reap_policy_days("interruptedExpiryDays", INTERRUPTED_EXPIRY_DAYS)
+        if not expiry or not active or active > now() - expiry * 86400:
+            raise ReapRefused("job-live:interrupted")
+        quiet = CLEAN_COORD_IDLE_HOURS
     else:
         raise ReapRefused("job-live:" + status[:40])
     repo, broken = clean_coord_repo(path, job_dir)
@@ -2817,7 +2827,7 @@ def clean_coord_gates(entry: dict, table: dict | None) -> None:
         raise ReapRefused("git-error:broken-worktree")
     if repo:   # in a worktree: only output git ignores and tracks nothing of
         clean_once(("coord-git", path), lambda: reap_git_proof(repo, path, CLEAN_IGNORED_PROOF), table is None)
-    if status in CLEAN_COORD_IDLE:   # untouched: the project around the output (its files and git state), then the output itself
+    if status in CLEAN_COORD_IDLE or status == "interrupted":   # untouched: the project around the output (its files and git state), then the output itself
         if repo and not broken:
             idle = clean_repo_idle_hours(repo, table is None)
             if idle < quiet:

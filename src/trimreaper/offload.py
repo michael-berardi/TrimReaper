@@ -214,9 +214,9 @@ def tree_stats(path: Path) -> dict:
             elif stat.S_ISSOCK(info.st_mode):
                 special = special or "socket"
             elif stat.S_ISFIFO(info.st_mode):
-                special = special or "fifo"
+                special = "fifo" if special in (None, "socket") else special
             elif stat.S_ISBLK(info.st_mode) or stat.S_ISCHR(info.st_mode):
-                special = special or "device"
+                special = "device" if special in (None, "socket") else special
         except OSError:
             complete = False
         if entries > WALK_ENTRIES or time.time() - start > WALK_SECONDS:
@@ -645,14 +645,17 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
     tracked = enclosing_checkout_refusal(path, item.get("parent"))
     if tracked:
         return tracked
-    if stats.get("special"):
-        return f"special-file:{stats['special']}"
     job = job_of(item["owner"]) if item["jobs"] else None
     state = statuses.get(job) if job else None
     if job and state is None:
         return f"job-unknown:{job}"
     if state in LIVE:
         return f"job-live:{job}:{state}"
+    if stats.get("special"):
+        if stats["special"] == "socket" and state in FINISHED:
+            item["skipSockets"] = True
+        else:
+            return f"special-file:{stats['special']}"
     quiet = SETTLE_SECONDS if state in FINISHED else item["quiet"]
     item["readQuiet"] = not job  # a job's folder is judged by changes and open handles: TrimReaper's and the job tool's own scans reset atime
     if now - stats["newest"] < quiet:
@@ -675,10 +678,20 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
     return None
 
 
-def copy_tree(source: Path, partial: Path) -> None:
+def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> None:
     if partial.exists():
         shutil.rmtree(partial)
     partial.parent.mkdir(parents=True, exist_ok=True)
+    if skip_sockets:
+        partial.mkdir(parents=True, exist_ok=True)
+        result = subprocess.run(
+            ["rsync", "-a", "--no-specials", "--no-devices", f"{source}/", f"{partial}/"],
+            capture_output=True, text=True,
+        )
+        if result.returncode:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
+        return
     # `cp -pPR`, not `ditto`: ditto folds AppleDouble `._name` files into the copy's metadata, so a tree holding one (an
     # unpacked zip's __MACOSX) never matched its signature and was re-planned every pass and never moved (0.23.9). cp keeps
     # every name, extended attributes (resource forks included), modes, times and symlinks as links.
@@ -688,7 +701,7 @@ def copy_tree(source: Path, partial: Path) -> None:
         raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
 
 
-def signature(path: Path) -> list:
+def signature(path: Path, *, skip_sockets: bool = False) -> list:
     """Relative path, type and size of every entry; two trees with equal signatures hold the same names and sizes."""
     rows = []
     for current, dirs, files in os.walk(path, followlinks=False):
@@ -696,6 +709,8 @@ def signature(path: Path) -> list:
         for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(current, d))]):
             full = os.path.join(current, name)
             info = os.lstat(full)
+            if skip_sockets and stat.S_ISSOCK(info.st_mode):
+                continue
             rows.append((os.path.relpath(full, path), stat.S_IFMT(info.st_mode), info.st_size if stat.S_ISREG(info.st_mode) else 0))
     return rows
 
@@ -731,8 +746,16 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
         return {"path": str(path), "to": str(dest), "bytes": item["bytes"], "moved": False, "reads": item.get("reads")}
     partial = dest.parent / f".offload-{dest.name}.{os.getpid()}.partial"
     core.reap_receipt({"kind": "offload-plan", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
-    copy_tree(path, partial)
-    if signature(path) != signature(partial):
+    skip_sockets = bool(item.get("skipSockets"))
+    if skip_sockets:
+        copy_tree(path, partial, skip_sockets=True)
+        orig_sig = signature(path, skip_sockets=True)
+        copy_sig = signature(partial, skip_sockets=True)
+    else:
+        copy_tree(path, partial)
+        orig_sig = signature(path)
+        copy_sig = signature(partial)
+    if orig_sig != copy_sig:
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"copy of {path} does not match the original; nothing was removed")
     if tree_stats(path)["newest"] > item["stats"]["newest"]:

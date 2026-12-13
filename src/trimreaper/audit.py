@@ -373,18 +373,34 @@ def run_audit(min_mb: int = DEFAULT_MIN_MB, budget_seconds: int = DEFAULT_BUDGET
             vm["path"] = _tilde(str(vm["path"]), home)
 
     targets = _candidate_targets(home)
-    per_root_slice = max(1.0, min(8.0, (budget * 0.85) / max(1, len(targets) / 4)))
+    pass1_slice = max(1.5, min(6.0, (budget * 0.55) / max(1, len(targets) / 8)))
 
-    def measure(item: tuple[str, str]) -> dict:
+    def measure(item: tuple[str, str], slice_s: float, limit: int) -> dict:
         path, group = item
-        root_deadline = min(deadline, time.monotonic() + per_root_slice)
-        res = _bounded_size(path, root_deadline)
+        root_deadline = min(deadline, time.monotonic() + slice_s)
+        res = _bounded_size(path, root_deadline, entry_limit=limit)
         return {"path": path, "group": group, **res}
 
     measured = []
     with ThreadPoolExecutor(max_workers=8) as pool:
-        for row in pool.map(measure, targets):
+        for row in pool.map(lambda it: measure(it, pass1_slice, PER_ROOT_ENTRY_LIMIT), targets):
             measured.append(row)
+
+    # Pass 2: spend leftover audit budget refining the largest roots that hit `time-budget`.
+    remaining = deadline - time.monotonic()
+    retry_indices = [
+        i for i, r in enumerate(measured)
+        if not r["complete"] and r.get("reason") == "time-budget"
+    ]
+    if remaining > 0.5 and retry_indices:
+        retry_indices.sort(key=lambda i: -measured[i]["bytes"])
+        retry_slice = max(2.0, min(12.0, (remaining * 0.9) / max(1, len(retry_indices) / 8)))
+        retry_items = [(measured[i]["path"], measured[i]["group"]) for i in retry_indices]
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            refined = list(pool.map(lambda it: measure(it, retry_slice, PER_ROOT_ENTRY_LIMIT * 2), retry_items))
+        for idx, row in zip(retry_indices, refined):
+            if row["complete"] or row["bytes"] >= measured[idx]["bytes"]:
+                measured[idx] = row
 
     total_measured = sum(r["bytes"] for r in measured)
     incomplete_roots = [
