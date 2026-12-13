@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.31.1 (2026-12-13)
+
+- Fix `trimreaper offload` (`split_link`) crashing with `[Errno 21] Is a directory` (or `ENOENT` on broken links) when splitting an older whole-folder overflow symlink that contains a symlink to a directory, a symlink to a file, a broken symlink, or a non-file special entry: recreate symlinks verbatim with `os.readlink`, link real subdirectories, copy regular files, and skip special entries.
+
 ## 0.31.0 (2026-12-12)
 
 - Spend unused `trimreaper audit` time budget in a second refinement pass on the largest roots that hit `time-budget`, drastically reducing unmeasured bytes without increasing the default 30 s budget.

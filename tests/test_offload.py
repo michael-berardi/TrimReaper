@@ -33,6 +33,13 @@ class Base(Home):
         stats = mock.patch.object(offload, "tree_stats", side_effect=self.fake_stats)
         stats.start()
         self.addCleanup(stats.stop)
+        # isolate offload tests from the real host's current disk usage
+        disk = mock.patch.object(host, "disk_state", return_value={
+            "path": "/System/Volumes/Data", "usedPercent": 85,
+            "usedBytes": 850 * 1024 ** 3, "freeBytes": 150 * 1024 ** 3, "measurement": "df-kP",
+        })
+        disk.start()
+        self.addCleanup(disk.stop)
 
     def fake_stats(self, path):
         newest = max(p.stat().st_mtime for p in [Path(path), *Path(path).rglob("*")])
@@ -813,3 +820,58 @@ class GitFetchNoise(Home):
             self.assertGreater(offload.tree_stats(repo)["newest"], cutoff, touched)
             newest, complete = offload.recent_change(str(repo), cutoff)
             self.assertIsNotNone(newest, touched)
+
+
+class SplitLinkSymlinks(Home):
+    """split_link preserves directory/file/broken symlinks without following them and skips special entries."""
+
+    def test_split_link_handles_dir_file_broken_symlinks_and_sockets(self):
+        import socket as sockmod
+
+        overflow = self.tmp / "overflow"
+        dest = overflow / "job-legacy"
+        dest.mkdir(parents=True)
+        real_sub = dest / "real-sub"
+        real_sub.mkdir()
+        (real_sub / "a.txt").write_text("inside")
+        (dest / "regular.txt").write_text("hello")
+
+        external_dir = self.home / "ext-target-dir"
+        external_dir.mkdir()
+        external_file = self.home / "ext-target-file.txt"
+        external_file.write_text("ext")
+
+        os.symlink(external_dir, dest / "link-to-dir")
+        os.symlink(external_file, dest / "link-to-file")
+        os.symlink(self.home / "does-not-exist", dest / "broken-link")
+
+        sock_path = dest / "dead.sock"
+        srv = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+        prev_cwd = os.getcwd()
+        try:
+            os.chdir(dest)
+            srv.bind("dead.sock")
+        finally:
+            os.chdir(prev_cwd)
+            srv.close()
+
+        folder = self.home / "J-3814"
+        os.symlink(dest, folder)
+        cfg = {"root": str(overflow)}
+
+        offload.split_link(folder, cfg)
+
+        self.assertTrue(folder.is_dir() and not folder.is_symlink())
+        self.assertTrue((folder / "real-sub").is_symlink())
+        self.assertEqual(os.readlink(folder / "real-sub"), str(real_sub))
+        self.assertTrue((folder / "regular.txt").is_file() and not (folder / "regular.txt").is_symlink())
+        self.assertEqual((folder / "regular.txt").read_text(), "hello")
+        self.assertTrue((folder / "link-to-dir").is_symlink())
+        self.assertEqual(os.readlink(folder / "link-to-dir"), str(external_dir))
+        self.assertTrue((folder / "link-to-file").is_symlink())
+        self.assertEqual(os.readlink(folder / "link-to-file"), str(external_file))
+        self.assertTrue((folder / "broken-link").is_symlink())
+        self.assertEqual(os.readlink(folder / "broken-link"), str(self.home / "does-not-exist"))
+        self.assertFalse((folder / "dead.sock").exists())
+        self.assertFalse((folder / "dead.sock").is_symlink())
+

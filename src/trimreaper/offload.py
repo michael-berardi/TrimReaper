@@ -529,9 +529,11 @@ def split_link(folder: Path, cfg: dict) -> None:
     holding.mkdir()
     try:
         for entry in sorted(dest.iterdir()):
-            if entry.is_dir() and not entry.is_symlink():
+            if entry.is_symlink():
+                os.symlink(os.readlink(entry), holding / entry.name)
+            elif entry.is_dir():
                 os.symlink(entry, holding / entry.name)
-            else:
+            elif entry.is_file():
                 shutil.copy2(entry, holding / entry.name)
         folder.unlink()
         os.rename(holding, folder)
