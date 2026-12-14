@@ -1,5 +1,14 @@
 # TrimReaper
 
+[![Latest release](https://img.shields.io/github/v/release/michael-berardi/TrimReaper?style=flat-square&label=release)](https://github.com/michael-berardi/TrimReaper/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
+[![macOS](https://img.shields.io/badge/platform-macOS-555?style=flat-square)](#install)
+[![CLI & MCP](https://img.shields.io/badge/interface-CLI_%C2%B7_MCP-6d28d9?style=flat-square)](#mcp)
+
+**Reclaim the disk coding agents leave behind — deleting only what 15 safety gates can prove is safe.**
+
+[Install](#install) · [First use](#first-use) · [Configuration](#configuration-and-retention) · [MCP](#mcp) · [Privacy](#privacy)
+
 TrimReaper reclaims disk space left by coding agents on macOS: job clones, build output,
 scratch folders and tool caches. It checks job state, Git, retention markers and running
 processes before removal. Unsaved work can be archived and verified before its folder goes.
@@ -74,6 +83,8 @@ The clone must be inside a configured `cloneBases` root. Configure that before r
 jobs; the example path above is a placeholder. `status --items` is a read-only audit.
 `tick` runs one scheduled pass; `schedule install` installs a launchd schedule every 30 minutes.
 
+If TrimReaper saved you gigabytes without losing work, starring the repo helps others find it. Rough edges → [open an issue](https://github.com/michael-berardi/TrimReaper/issues).
+
 ## Configuration and retention
 
 Settings live in `~/.config/trimreaper/config.json`, or the file named by `TRIMREAPER_CONFIG`:
@@ -130,5 +141,7 @@ on this machine. [PRIVACY.md](PRIVACY.md) lists every file, how long it stays an
 - [Security reports](SECURITY.md) · [Changelog](CHANGELOG.md) · [MIT license](LICENSE)
 
 ---
+
+**Works well with** [Smart Build](https://github.com/michael-berardi/smart-build) (fair build queue) · [UltraCompress](https://github.com/michael-berardi/ultracompress) (session compaction) · [Steak Pi](https://github.com/michael-berardi/steak-pi) (Pi subagents) · [All projects →](https://github.com/michael-berardi)
 
 Part of [Pareto Cybernetics](https://paretocybernetics.com/projects/trimreaper/): free, private, open-source tools for working with AI agents.
