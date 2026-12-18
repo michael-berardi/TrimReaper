@@ -222,6 +222,10 @@ CLEAN_REFUSED_CAUSES = ("removal-error:", "removal-stopped:filesystem", "removal
 CLEAN_JOB_REGENERABLE = re.compile(r"(?i)^(?:fixtures?|candidates?|deploy.*|release-?candidates?|.*-candidates?|candidate-.*|.*-fixtures?|fixtures?-.*|"
                                    r"checkouts?|wt|worktrees?|.*-wt|builds?|dist|out|outputs?|native-runs|runs|tmp|temp)$")
 CLEAN_JOB_SECONDS = 120          # wall clock one rung's job sweep may spend, dry run or not
+CLEAN_SMALL_TEMP_DIR_BYTES = 1 << 20         # tempRoot debris dirs smaller than 1 MiB use batched lsof snapshots + wall-clock cap
+CLEAN_SMALL_TEMP_DIR_BATCH_MIN = 5           # only batch when a rung has at least this many eligible tiny temp dirs
+CLEAN_SMALL_TEMP_DIR_TABLE_TTL = 2.0         # seconds before refreshing the shared process table during tiny temp-dir sweeps
+CLEAN_SMALL_TEMP_DIR_SECONDS = 60.0          # wall clock cap for tiny temp-dir leftovers per rung so offload/ticks never starve
 CLEAN_RELEASE_SUFFIXES = (".dmg", ".pkg", ".app", ".zip", ".tgz", ".tar.gz", ".tar.xz", ".xz", ".deb", ".rpm", ".msi", ".exe", ".appimage",
                           ".ipa", ".apk", ".whl", ".crate", ".vsix", ".nupkg")
 CLEAN_TAGGED_WALK_SECONDS = 60     # wall clock one tagged cache's idle walk may spend; a walk that runs out keeps the folder
@@ -1169,6 +1173,8 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "claude-cli", "busy": ("claude",), "paths": (("Library", "Caches", "claude-cli-nodejs"),)},
     {"tool": "codex-cache", "busy": ("codex",), "paths": ((".codex", "cache"), (".codex", ".tmp"))},
     {"tool": "npm-npx", "busy": ("npm", "npx"), "paths": ((".npm", "_npx"),)},
+    {"tool": "gemini-updates", "busy": ("gemini",), "paths": (("Library", "Caches", "com.google.GeminiMacOS", "Updates"),)},
+    {"tool": "codex-sparkle", "busy": ("codex",), "paths": (("Library", "Caches", "com.openai.codex", "org.sparkle-project.Sparkle"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
 CLEAN_DARWIN_USER_CACHES = (
@@ -1953,18 +1959,71 @@ def clean_temp_file_cmd_match(root: str, name: str, cmds: list[str]) -> bool:
     return False
 
 
-def clean_temp_nested_git_proof(path: str, original: str) -> None:
-    """Prove every git repository inside a temp-root folder is clean, stash-free, on a branch with a remote upstream,
-    and has zero unpushed commits across HEAD, every local branch, and every tag, with no protected leaves, preserving
-    retention markers, or bare/unlinked git dirs."""
+def clean_temp_linked_worktree(repo: str, path: str) -> tuple[str, str] | None:
+    """Return `(common_dir, gitdir)` when `repo` is a verified linked git worktree whose common `.git` directory lives
+    outside `path`; else None. Stashes and other local branches live in `common_dir`, not in the linked worktree."""
+    dot_git = os.path.join(repo, ".git")
+    if not os.path.isfile(dot_git) or os.path.islink(dot_git):
+        return None
+    code, out = reap_git(repo, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
+    lines = [line.strip() for line in (out or "").splitlines() if line.strip()]
+    if code != 0 or len(lines) != 2:
+        return None
+    try:
+        gitdir, common_dir = reap_canon(lines[0]), reap_canon(lines[1])
+        repo_canon, path_canon = reap_canon(repo), reap_canon(path)
+    except OSError:
+        return None
+    if gitdir == common_dir or not os.path.isdir(common_dir) or reap_inside(common_dir, path_canon):
+        return None
+    try:
+        back = reap_read_pointer(os.path.join(gitdir, "gitdir"))
+    except (OSError, UnicodeError):
+        return None
+    if not back:
+        return None
+    expected = os.path.join(repo_canon, ".git")
+    try:
+        if reap_canon(back) != reap_canon(expected) and reap_canon(os.path.dirname(back)) != repo_canon:
+            return None
+    except OSError:
+        return None
+    return common_dir, gitdir
+
+
+def clean_temp_nested_git_proof(path: str, original: str) -> list[tuple[str, str, str]]:
+    """Prove every git repository inside a temp-root folder is safe to remove:
+    - Standalone repos must be clean, stash-free, on a branch with a remote upstream, and have zero unpushed commits
+      across HEAD, every local branch, and every tag.
+    - Linked worktrees whose common `.git` lives outside `path` must be unlocked, clean, have all HEAD/reflog commits
+      saved on a branch/tag/remote, and have HEAD pushed to a remote; main-repo stashes and unrelated branches live in
+      the common git dir and are unaffected by removing the linked worktree.
+    Returns `[(common_dir, gitdir, repo)]` for any proved linked worktrees so their metadata can be forgotten after removal."""
     repos, git_dirs = [], []
     reap_protected_scan(path, allow_git=True, markers=True, repos=repos, git_dirs=git_dirs)
     if git_dirs or not repos or len(repos) > 16:
         raise ReapRefused(original)
+    linked: list[tuple[str, str, str]] = []
     for repo in sorted(repos):
         rel = os.path.relpath(repo, path)
         tag = os.path.basename(path) if rel == "." else rel
         with reap_git_session(repo):
+            wt = clean_temp_linked_worktree(repo, path)
+            if wt is not None:
+                common_dir, gitdir = wt
+                if os.path.lexists(os.path.join(gitdir, "locked")):
+                    raise ReapRefused(f"nested-git-locked:{tag}")
+                code, out = reap_git_clean_closed(repo)
+                if code != 0:
+                    raise ReapRefused(f"nested-git-unproven:status-exit-{code}:{tag}")
+                if out.strip():
+                    raise ReapRefused(f"nested-git-dirty:{tag}")
+                clean_commits_saved(repo, "HEAD")
+                code, ahead = reap_git(repo, "rev-list", "--count", "HEAD", "--not", "--remotes")
+                if code != 0 or not ahead.strip().isdigit() or int(ahead):
+                    raise ReapRefused(f"nested-git-unpushed:{tag}")
+                linked.append((common_dir, gitdir, repo))
+                continue
             code, out = reap_git_clean_closed(repo)
             if code != 0:
                 raise ReapRefused(f"nested-git-unproven:status-exit-{code}:{tag}")
@@ -1987,6 +2046,7 @@ def clean_temp_nested_git_proof(path: str, original: str) -> None:
             code, ahead_all = reap_git(repo, "rev-list", "--count", "--branches", "--tags", "--not", "--remotes")
             if code != 0 or not ahead_all.strip().isdigit() or int(ahead_all):
                 raise ReapRefused(f"nested-git-unpushed:{tag}")
+    return linked
 
 
 def clean_temp_regen_git_proof(parent: str, child_name: str) -> None:
@@ -2011,9 +2071,12 @@ def clean_temp_folder_gates(path: str, entry: dict) -> None:
     except ReapRefused as refusal:
         if not str(refusal).startswith("nested-git:"):
             raise
-        clean_temp_nested_git_proof(path, str(refusal))
+        linked = clean_temp_nested_git_proof(path, str(refusal))
         entry["allowGit"] = True
         clean_memo_put(("temp-folder-git", path), True)
+        if linked:
+            entry["linkedWorktrees"] = linked
+            clean_memo_put(("temp-folder-worktrees", path), linked)
 
 
 CLEAN_SWIFT_CACHES = ("SDKExplicitPrecompiledModules", "SDKStatCaches.noindex", "ModuleCache.noindex")
@@ -2084,8 +2147,9 @@ def clean_exact_identity(path: str) -> tuple:
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
-def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
+def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | None = None) -> None:
     path, kind = entry["path"], entry["name"]
+    is_fresh = (table is None) if fresh is None else fresh
     clean_output_boundary(entry)
     if "exactIdentity" in entry and clean_exact_identity(path) != entry["exactIdentity"]:
         raise ReapRefused("exact-path:identity-changed")
@@ -2100,11 +2164,15 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
     if kind == "project-dependencies":
         clean_project_gates(entry, table)
     elif kind == "agent-leftovers" and entry.get("tempRoot"):
-        clean_once(("temp-folder", path), lambda: clean_temp_folder_gates(path, entry), table is None)
-        if table is not None and clean_memo_get(("temp-folder-git", path)):
-            entry["allowGit"] = True
+        clean_once(("temp-folder", path), lambda: clean_temp_folder_gates(path, entry), is_fresh)
+        if not is_fresh:
+            if clean_memo_get(("temp-folder-git", path)):
+                entry["allowGit"] = True
+            linked = clean_memo_get(("temp-folder-worktrees", path))
+            if linked:
+                entry["linkedWorktrees"] = linked
     elif kind != "rust-build-output":
-        clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
+        clean_once(("folder", path), lambda: clean_folder_gates(path), is_fresh)
     if kind == "project-dependencies":
         pass
     elif kind == "rust-build-output":
@@ -2149,7 +2217,7 @@ def clean_extra_gates(entry: dict, table: dict | None = None) -> None:
             raise ReapRefused("not-owned-by-user")
         if entry.get("regenChild"):
             clean_temp_regen_git_proof(entry["root"], os.path.basename(path))
-        clean_stale_tree(path, entry.get("idleHours", 6), fresh=table is None)
+        clean_stale_tree(path, entry.get("idleHours", 6), fresh=is_fresh)
     elif kind == "browser-clones":
         info = os.lstat(path)
         if info.st_uid != os.getuid():
@@ -2724,18 +2792,23 @@ def clean_coord_status(command: list, job: str, fresh: bool, list_command: list 
         return tuple(known)
     if list_command and not fresh:
         batch = clean_coord_batch(list_command, False)
-        if batch is not None:
-            hit = batch.get(job.upper())
-            if hit is not None:
-                found = (hit[0], hit[1], None)
-                clean_memo_put(key, list(found))
-                return found
-            misses = clean_memo_get(("coord-batch-misses",)) or 0
-            if misses >= CLEAN_COORD_FALLBACK_LIMIT:
-                found = (None, None, "job-status-unknown:not-in-list")
-                clean_memo_put(key, list(found))
-                return found
-            clean_memo_put(("coord-batch-misses",), misses + 1)
+        if batch is None:
+            # Fail closed when the configured batch list failed or timed out: never fall through to an
+            # unbounded N+1 storm of per-job `job-get` calls that stalls ticks for an hour.
+            found = (None, None, "job-status-unknown:batch-unavailable")
+            clean_memo_put(key, list(found))
+            return found
+        hit = batch.get(job.upper())
+        if hit is not None:
+            found = (hit[0], hit[1], None)
+            clean_memo_put(key, list(found))
+            return found
+        misses = clean_memo_get(("coord-batch-misses",)) or 0
+        if misses >= CLEAN_COORD_FALLBACK_LIMIT:
+            found = (None, None, "job-status-unknown:not-in-list")
+            clean_memo_put(key, list(found))
+            return found
+        clean_memo_put(("coord-batch-misses",), misses + 1)
     argv = [os.path.expanduser(part) if not index else part for index, part in enumerate(command)] + [job]
     program = argv[0] if os.path.isabs(argv[0]) else shutil.which(argv[0])
     found: tuple = (None, None, "job-status-unknown:command-missing")
@@ -3855,6 +3928,9 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
                            **({"approved": approved} if approved is not None else {}))
     if result["outcome"] == "deleted" and entry["kind"] == "worktree":
         result["checks"].append(reap_worktree_forget(os.path.join(entry["repo"], ".git"), entry["gitdir"], path))
+    elif result["outcome"] == "deleted" and entry.get("linkedWorktrees"):
+        for common_dir, gitdir, repo_path in entry["linkedWorktrees"]:
+            result["checks"].append(reap_worktree_forget(common_dir, gitdir, repo_path))
     after = clean_free()
     entry["outcome"] = result["outcome"] if result["outcome"] != "deleted" else "removed"
     entry["dfDeltaBytes"] = (after - free_before) if None not in (after, free_before) else None
@@ -3995,15 +4071,24 @@ def clean_output_locks(stack: ExitStack, entry: dict, apply: bool) -> None:
         entry["_swiftLock"] = reap_scratch_entry(info)
 
 
+def clean_is_small_temp_dir(entry: dict) -> bool:
+    """True for tiny (<1 MiB) `agent-leftovers` tempRoot directories whose per-item `lsof` overhead would otherwise
+    turn thousands of 4 KiB scratch folders into a multi-hour tick stall."""
+    return (entry.get("name") == "agent-leftovers" and entry.get("kind") == "debris"
+            and bool(entry.get("tempRoot")) and (entry.get("bytes") or 0) < CLEAN_SMALL_TEMP_DIR_BYTES)
+
+
 def clean_act(entry: dict, run_id: str, days: int) -> None:
     if entry["kind"] == "tool-cache":
         return clean_run_tool(entry, run_id)
     if entry["kind"] == "temp-file-batch":
         return clean_remove_temp_files(entry, run_id)
     if entry["kind"] == "debris":
+        temp_table = entry.pop("_tempTable", None)
+        last_look = (lambda: clean_extra_gates(entry, temp_table, fresh=True)) if temp_table is not None else (lambda: clean_extra_gates(entry))
         with ExitStack() as stack:
             clean_output_locks(stack, entry, True)
-            clean_remove_folder(entry, run_id, entry["root"], bool(entry.get("allowGit")), lambda: clean_extra_gates(entry))
+            clean_remove_folder(entry, run_id, entry["root"], bool(entry.get("allowGit")), last_look)
             if entry["name"] == "overflow-retention" and entry.get("outcome") == "removed":
                 clean_overflow_unlink(entry)
         return
@@ -4557,10 +4642,27 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             with reap_cleanup_owner("clean"):
                 if not steady:
                     current = clean_occupancy(clean_disk(), low)
+                small_temp_eligible = sum(1 for e in entries if "keep" not in e and clean_entry_key(e) not in attempted and clean_is_small_temp_dir(e))
+                batch_small_temp = small_temp_eligible >= CLEAN_SMALL_TEMP_DIR_BATCH_MIN
+                small_temp_started = None
+                small_temp_table = None
+                small_temp_table_at = 0.0
                 for entry in entries:
                     key = clean_entry_key(entry)
                     if (not steady and current["goalMet"] is True) or "keep" in entry or key in attempted:
                         continue
+                    is_small_temp = batch_small_temp and clean_is_small_temp_dir(entry)
+                    if is_small_temp:
+                        mono = time.monotonic()
+                        if small_temp_started is None:
+                            small_temp_started = mono
+                        elif mono - small_temp_started >= CLEAN_SMALL_TEMP_DIR_SECONDS:
+                            entry["keep"] = "deferred:temp-dir-budget"
+                            continue
+                        if small_temp_table is None or mono - small_temp_table_at >= CLEAN_SMALL_TEMP_DIR_TABLE_TTL:
+                            small_temp_table = reap_process_table()
+                            small_temp_table_at = mono
+                        entry["_tempTable"] = small_temp_table
                     attempted[key] = merged[key] = entry
                     entry["attemptedRung"] = rung_id
                     try:
@@ -4685,6 +4787,7 @@ CLEAN_DEDUPE_MACHO = frozenset({b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca
 
 CLEAN_DEDUPE_DEP_NAMES = frozenset({"node_modules", ".pnpm-store"})
 CLEAN_DEDUPE_DEP_MIN_BYTES = 16 * 1024          # dependency trees are mostly small files: 7 of 17 GB of duplicates were under 256 KB (2026-11-26)
+CLEAN_DEDUPE_DEP_MAX_NLINK = 8                  # npm postinstall hardlink pairs inside node_modules (e.g. workerd/bin/workerd <-> @cloudflare/workerd-*/bin/workerd)
 CLEAN_DEDUPE_DEP_MIN_AGE_SECONDS = 30 * 60      # an installer finishes writing long before this; the swap re-checks inode, size, mtime and hash
 CLEAN_DEDUPE_COORD_IDLE = ("done", "failed", "cancelled", "interrupted", "parked", "blocked")
 CLEAN_DEDUPE_DEP_SECONDS = 60
@@ -4736,12 +4839,18 @@ def clean_dedupe_candidate(path: str, at: float):
     deps = clean_dedupe_in_deps(path)
     floor = CLEAN_DEDUPE_DEP_MIN_BYTES if deps else CLEAN_DEDUPE_MIN_BYTES
     quiet = CLEAN_DEDUPE_DEP_MIN_AGE_SECONDS if deps else CLEAN_DEDUPE_MIN_AGE_SECONDS
-    if (not stat.S_ISREG(info.st_mode) or info.st_size < floor or info.st_nlink != 1 or info.st_mode & 0o7111
+    # Inside package-manager dependency trees (`node_modules`), APFS clonefile preserves Mach-O code signatures
+    # and execution (unlike transparent compression); allow plain executable/Mach-O binaries and co-located
+    # hardlink pairs (e.g. Cloudflare `workerd`), while still forbidding setuid/setgid/sticky bits and keeping
+    # the stricter non-code / nlink==1 contract everywhere outside dependency trees.
+    mode_bad = bool(info.st_mode & 0o7000) if deps else bool(info.st_mode & 0o7111)
+    nlink_bad = not (1 <= info.st_nlink <= CLEAN_DEDUPE_DEP_MAX_NLINK) if deps else (info.st_nlink != 1)
+    if (not stat.S_ISREG(info.st_mode) or info.st_size < floor or nlink_bad or mode_bad
             or info.st_uid != os.getuid() or getattr(info, "st_flags", 0) or at - max(info.st_mtime, info.st_ctime) < quiet):
         return None
     try:
         with os.fdopen(os.open(path, CLEAN_DEDUPE_READ), "rb") as handle:
-            if not os.path.samestat(info, os.fstat(handle.fileno())) or handle.read(4) in CLEAN_DEDUPE_MACHO:
+            if not os.path.samestat(info, os.fstat(handle.fileno())) or (not deps and handle.read(4) in CLEAN_DEDUPE_MACHO):
                 return None
     except OSError:
         return None
@@ -4954,10 +5063,10 @@ def clean_dedupe_dep_roots(errors: list, deadline=None, cursor=None, skip_roots=
     return found
 
 
-def clean_dedupe_metadata(fd: int):
+def clean_dedupe_metadata(fd: int, *, expected_nlink: int = 1):
     """Only plain files. Darwin may attach identical provenance to both; never discard a different attribute or ACL."""
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or getattr(info, "st_flags", 0):
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != expected_nlink or getattr(info, "st_flags", 0):
         return None
     try:
         libc = ctypes.CDLL("libc.dylib", use_errno=True)
@@ -4982,7 +5091,14 @@ def clean_dedupe_metadata(fd: int):
         return None
 
 
-def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired):
+def clean_dedupe_identity(info, *, link_group: bool = False):
+    """Full file identity, or ctime-insensitive identity when sequentially replacing sibling hardlinks of one inode."""
+    if link_group:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
+    return clean_compress_identity(info)
+
+
+def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired, *, expected_nlink: int | None = None):
     """Pin the destination directory through exclusive creation, validation, rename and any cleanup."""
     folder, name = os.path.split(target)
     temp = '.' + uuid.uuid4().hex + CLEAN_DEDUPE_TEMP
@@ -4991,12 +5107,14 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired):
     temp_fd = None
     published = False
     created = None
+    link_group = expected_nlink is not None
+    nlink = expected_nlink if link_group else 1
     try:
-        expected = clean_compress_identity(scanned)
+        expected = (scanned.st_dev, scanned.st_ino, scanned.st_size, scanned.st_mtime_ns, nlink) if link_group else clean_compress_identity(scanned)
         with os.fdopen(os.open(name, CLEAN_DEDUPE_READ, dir_fd=parent), 'rb') as old:
-            if clean_compress_identity(os.fstat(old.fileno())) != expected:
+            if clean_dedupe_identity(os.fstat(old.fileno()), link_group=link_group) != expected:
                 return 'changed'
-            metadata = clean_dedupe_metadata(old.fileno())
+            metadata = clean_dedupe_metadata(old.fileno(), expected_nlink=nlink)
         if metadata is None:
             return 'metadataKept'
         if expired():
@@ -5011,7 +5129,7 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired):
         temp_fd = os.open(temp, CLEAN_DEDUPE_READ, dir_fd=parent)
         if not os.path.samestat(created, os.fstat(temp_fd)):
             raise OSError('dedupe-temp-identity-changed')
-        if clean_dedupe_metadata(temp_fd) != metadata:
+        if clean_dedupe_metadata(temp_fd, expected_nlink=1) != metadata:
             return 'metadataKept'
         if expired() or clean_dedupe_hash(target) != digest or expired() or clean_dedupe_hash(temp_fd) != digest:
             return 'changed'
@@ -5027,7 +5145,7 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired):
         if expired():
             return 'deferred'
         if (not os.path.samestat(os.fstat(parent), os.lstat(folder)) or reap_canon(folder) != folder
-                or clean_compress_identity(os.lstat(name, dir_fd=parent)) != expected
+                or clean_dedupe_identity(os.lstat(name, dir_fd=parent), link_group=link_group) != expected
                 or clean_compress_identity(os.lstat(temp, dir_fd=parent)) != ready):
             return 'changed'
         os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -5058,52 +5176,87 @@ def clean_dedupe_run(roots: list, dry_run: bool, at: float | None = None, clone=
             result["incomplete"] = "dedupe-time-limit"
             return True
         return False
-    first, sources = {}, {}
+    first, sources, pending_links = {}, {}, {}
+
+    def process_inode(items):
+        rep_target, rep_scanned = items[0]
+        size = (rep_scanned.st_dev, rep_scanned.st_size)
+        # Do not hash unique sizes. The second distinct inode promotes the first to a digest source.
+        if size not in sources and size not in first:
+            first[size] = (rep_target, rep_scanned.st_nlink)
+            return
+        group = sources.setdefault(size, {})
+        if size in first:
+            src_path, src_nlink = first.pop(size)
+            try:
+                group[clean_dedupe_hash(src_path)] = (src_path, src_nlink)
+            except OSError as error:
+                result['errors'].append({'path': clean_tilde(src_path), 'error': str(error)})
+        if expired():
+            return
+        try:
+            digest = clean_dedupe_hash(rep_target)
+            if expired():
+                return
+            source, src_nlink = group.setdefault(digest, (rep_target, rep_scanned.st_nlink))
+            if source == rep_target:
+                return
+            private = clean_dedupe_private_bytes(rep_target)
+            if private == 0:
+                result['alreadyShared'] = result.get('alreadyShared', 0) + 1
+                return
+            if expired():
+                return
+            if dry_run:
+                with os.fdopen(os.open(source, CLEAN_DEDUPE_READ), 'rb') as src:
+                    src_meta = clean_dedupe_metadata(src.fileno(), expected_nlink=src_nlink)
+                if src_meta is None:
+                    result['metadataKept'] = result.get('metadataKept', 0) + 1
+                    return
+                for link_path, link_stat in items:
+                    with os.fdopen(os.open(link_path, CLEAN_DEDUPE_READ), 'rb') as dst:
+                        if clean_dedupe_metadata(dst.fileno(), expected_nlink=link_stat.st_nlink) != src_meta:
+                            result['metadataKept'] = result.get('metadataKept', 0) + 1
+                            return
+                result['files'] += len(items)
+                result['bytes'] += rep_scanned.st_size if private is None else private
+                return
+            multi = len(items) > 1
+            if multi:
+                for link_path, _ in items:
+                    if expired():
+                        result['deferred'] = result.get('deferred', 0) + 1
+                        return
+                    if held(link_path):
+                        result['held'] = result.get('held', 0) + 1
+                        return
+            swapped = 0
+            for idx, (link_path, link_stat) in enumerate(items):
+                expected_nlink = (rep_scanned.st_nlink - idx) if multi else None
+                reason = clean_dedupe_swap(source, link_path, link_stat, digest, clone, held, expired, expected_nlink=expected_nlink)
+                if reason:
+                    result[reason] = result.get(reason, 0) + 1
+                    break
+                swapped += 1
+            if swapped:
+                result['files'] += swapped
+                if swapped == len(items):
+                    result['bytes'] += rep_scanned.st_size if private is None else private
+        except (OSError, ReapRefused) as error:
+            result['errors'].append({'path': clean_tilde(rep_target), 'error': str(error)})
+
     for target, scanned in clean_dedupe_walk(roots, at, skip_roots=skip_roots, expired=expired, cursor=cursor):
         if expired():
             break
-        size = (scanned.st_dev, scanned.st_size)
-        # Do not hash unique sizes. The second appearance promotes the first path to a digest source.
-        if size not in sources and size not in first:
-            first[size] = target
+        if scanned.st_nlink > 1:
+            ino_key = (scanned.st_dev, scanned.st_ino)
+            bucket = pending_links.setdefault(ino_key, [])
+            bucket.append((target, scanned))
+            # Only deduplicate a hardlinked dependency inode once every one of its links has been seen inside the walked roots.
+            if len(bucket) == scanned.st_nlink:
+                process_inode(pending_links.pop(ino_key))
             continue
-        group = sources.setdefault(size, {})
-        if size in first:
-            source = first.pop(size)
-            try:
-                group[clean_dedupe_hash(source)] = source
-            except OSError as error:
-                result['errors'].append({'path': clean_tilde(source), 'error': str(error)})
-        if expired():
-            break
-        try:
-            digest = clean_dedupe_hash(target)
-            if expired():
-                break
-            source = group.setdefault(digest, target)
-            if source == target:
-                continue
-            private = clean_dedupe_private_bytes(target)
-            if private == 0:
-                result['alreadyShared'] = result.get('alreadyShared', 0) + 1
-                continue
-            if expired():
-                break
-            if dry_run:
-                with os.fdopen(os.open(target, CLEAN_DEDUPE_READ), 'rb') as dst, os.fdopen(os.open(source, CLEAN_DEDUPE_READ), 'rb') as src:
-                    metadata = clean_dedupe_metadata(dst.fileno())
-                    if metadata is None or metadata != clean_dedupe_metadata(src.fileno()):
-                        result['metadataKept'] = result.get('metadataKept', 0) + 1
-                        continue
-            else:
-                reason = clean_dedupe_swap(source, target, scanned, digest, clone, held, expired)
-                if reason:
-                    result[reason] = result.get(reason, 0) + 1
-                    continue
-            result['files'] += 1
-            result['bytes'] += scanned.st_size if private is None else private
-        except (OSError, ReapRefused) as error:
-            result['errors'].append({'path': clean_tilde(target), 'error': str(error)})
+        process_inode([(target, scanned)])
     expired()  # include exhaustion in the last file, an empty walk or root enumeration
     return result
 
@@ -5590,6 +5743,7 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
         except OSError:
             continue
     planned = [(p, i) for p, i in planned if (i.st_dev, i.st_ino) not in held]
+    planned.sort(key=lambda pair: (-pair[1].st_size, pair[0]))
     result["planned"] = len(planned)
     result["plannedBytes"] = sum(i.st_size for _, i in planned)
     if dry_run:

@@ -1176,8 +1176,9 @@ def reap_git_clean_walk(repo: str, protected_ok: bool = False) -> tuple[int, str
                     asked.append((name, sub, info))
         ignored = reap_git_ignored(repo, [sub for _, sub, _ in asked]) if asked else set()
         for name, sub, info in asked:
-            if sub in ignored or (name == ".astro" and stat.S_ISDIR(info.st_mode) and sub not in tracked_dirs):
-                continue  # Astro's untracked metadata output is regenerable even without a project ignore rule.
+            if sub in ignored or (name == ".astro" and stat.S_ISDIR(info.st_mode) and sub not in tracked_dirs) \
+                    or (sub == ".steak-pi" and stat.S_ISDIR(info.st_mode) and sub not in tracked_dirs):
+                continue  # Astro metadata and root .steak-pi agent state are not source even without a per-repo ignore rule.
             if not stat.S_ISDIR(info.st_mode):
                 return True
             enter.append((name, sub, info))

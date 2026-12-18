@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.31.2 (2026-12-18)
+
+- `dedupe-clones`: allow APFS `clonefile` deduplication of plain Mach-O/executable binaries and co-located hardlink pairs (such as Cloudflare `workerd`'s `nlink=2` postinstall pairs) inside `node_modules/` once every link of the duplicate inode is accounted for inside the walked dependency roots, while keeping executables, Mach-O binaries, and hardlinks strictly excluded outside dependency trees.
+- `core` (`reap_git_clean_walk`): exempt untracked root `.steak-pi/` agent snapshot directories (matching `.astro`), so clean repositories no longer falsely fail routine/steady cleans or offload with `dirty:??`.
+- `coordinator-outputs` / `overflow-retention`: fail closed (`job-status-unknown:batch-unavailable`) when configured `coordinatorJobListCommand` fails or times out instead of falling through to an unbounded N+1 storm of per-job `job-get` calls that could stall ticks for an hour.
+- `agent-leftovers`: recognize linked git worktrees inside temp folders (`/tmp`, `$TMPDIR`) whose common `.git` lives outside the temp folder — main-repo stashes and unrelated local branches no longer falsely refuse clean, pushed linked worktrees (`nested-git-stash`), and removed worktree metadata is cleanly forgotten.
+- `agent-leftovers`: batch fresh `reap_process_table()` snapshots (refreshed every 2s) and enforce a 60s per-rung wall-clock budget for tiny (`<1 MiB`) temp-root directories when 5+ are eligible, preventing thousands of small scratch directories from stalling ticks and causing `cleanup-owner-busy`.
+- `compress-logs`: sort eligible idle history/database files largest-first so the largest transcripts compress first within the pass budget.
+- `dev-tool-caches`: include Gemini macOS (`Updates`) and Codex Sparkle updater download caches.
+
 ## 0.31.1 (2026-12-13)
 
 - Fix `trimreaper offload` (`split_link`) crashing with `[Errno 21] Is a directory` (or `ENOENT` on broken links) when splitting an older whole-folder overflow symlink that contains a symlink to a directory, a symlink to a file, a broken symlink, or a non-file special entry: recreate symlinks verbatim with `os.readlink`, link real subdirectories, copy regular files, and skip special entries.
