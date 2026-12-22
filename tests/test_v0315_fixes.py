@@ -9,7 +9,42 @@ from pathlib import Path
 from unittest import mock
 
 from helpers import Home
+from test_v0314_fixes import HOUR, fake_ps, ps
 from trimreaper import clean
+
+
+class NpxBehindAWrapper(unittest.TestCase):
+    def test_an_npx_behind_a_wrapper_that_stays_is_judged_by_its_own_program(self):
+        shows, hides = "node /h/.npm/_npx/ab12/node_modules/.bin/server", "some-server"
+        for wrapper in ("/a/.volta/bin/npx -y server", "caffeinate -i npx server", "sh -c npx server 2>log"):
+            wrapped = ((10, 1, 5 * HOUR, wrapper), (11, 10, 5 * HOUR, "npm exec server"))
+            with self.subTest(wrapper=wrapper):
+                with mock.patch.object(clean, "clean_run", fake_ps([ps(*wrapped, (12, 11, 5 * HOUR, shows))])):
+                    clean.clean_npm_gate("npx")
+                # the npx inside hides its program, is still fetching, or the wrapper runs something of its own beside it: everything stays
+                for rows, why in ((ps(*wrapped, (12, 11, 5 * HOUR, hides)), "npx-program-unknown:pid 11"),
+                                  (ps(wrapped[0], (11, 10, 60, "npm exec server"), (12, 11, 50, shows)), "npx-may-be-fetching:pid 11"),
+                                  (ps(*wrapped, (12, 11, 5 * HOUR, shows), (13, 10, 5 * HOUR, hides)), "npx-program-unknown:pid 10")):
+                    with mock.patch.object(clean, "clean_run", fake_ps([rows])), self.assertRaisesRegex(clean.ReapRefused, why):
+                        clean.clean_npm_gate("npx")
+
+    def test_an_npx_that_became_another_or_a_program_that_names_npx_is_no_wrapper(self):
+        """What the review of this rule found: each of these let the folder of a running program go."""
+        shows = "node /h/.npm/_npx/cd34/node_modules/.bin/pkgb"
+        trees = {
+            "a program with npx among its arguments": ps((10, 1, 5 * HOUR, "npm exec pkga npx pkgb"), (11, 10, 5 * HOUR, "pkga npx pkgb"),
+                                                         (12, 11, 5 * HOUR, "npm exec pkgb"), (13, 12, 5 * HOUR, shows)),
+            "that program without its npx": ps((11, 1, 5 * HOUR, "pkga npx pkgb"), (12, 11, 5 * HOUR, "npm exec pkgb"), (13, 12, 5 * HOUR, shows)),
+            "exec npx, and a hidden worker left behind": ps((10, 1, 5 * HOUR, "npm exec pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
+                                                           (12, 11, 5 * HOUR, "worker"), (13, 11, 5 * HOUR, shows)),
+            "npx as a script of node": ps((10, 1, 5 * HOUR, "node /l/npm/bin/npx-cli.js pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
+                                          (12, 11, 5 * HOUR, shows)),
+            "a child that only looks like npx": ps((10, 1, 5 * HOUR, "sh -c npx pkga"), (11, 10, 5 * HOUR, "pkga npx pkgb")),
+        }
+        for name, rows in trees.items():
+            with self.subTest(name), mock.patch.object(clean, "clean_run", fake_ps([rows])), \
+                    self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
+                clean.clean_npm_gate("npx")
 
 
 class GoneBetweenListingAndLook(Home):

@@ -467,6 +467,27 @@ def clean_npm_command(command: str) -> str | None:
     return found
 
 
+CLEAN_NPX_TITLE = ["npm", "exec"]   # npm gives its process this title as soon as it runs, whether it was started as npx or as npm
+
+
+def clean_npx_wrapper(command: str) -> bool:
+    """Whether this only waits for an npx it started: a version manager's shim, `caffeinate -i npx`, a shell. In front of npx it may name
+    nothing but starters, options and settings. Never npm itself: what it ran may have become another npx (`exec npx b`) and left
+    something behind that still runs from the first folder. Nor a program with the word npx among its arguments."""
+    words = command.split()
+    if words[:2] == CLEAN_NPX_TITLE:
+        return False
+    for word in words:
+        program = clean_program(word)
+        if word.startswith("-") or "=" in word or word.isdigit():
+            continue
+        if program in ("npm", "npx"):
+            return True
+        if program == "node" or program not in CLEAN_NPM_STARTERS:
+            return False
+    return False
+
+
 def clean_npm_gate(kind: str) -> None:
     """ReapRefused while an npm install or fetch is, or may be, in progress. `npx` (the folders npx runs programs from) also needs every
     running npx to show, by a path below `_npx`, where its program runs from: a program that hides its path could be running from the folder
@@ -484,9 +505,8 @@ def clean_npm_gate(kind: str) -> None:
         started, below, seen = children.get(pid, []), [], {pid}
         if not started or age < CLEAN_NPM_FETCH_SECONDS:
             raise ReapRefused(f"in-use:npx-may-be-fetching:pid {pid}")
-        # Every child is an npx itself: this one is a wrapper that stays (a version manager's shim, `caffeinate -i npx`, a shell). It runs
-        # nothing of its own from a folder, and each of those children has its own turn in this loop.
-        if kind != "npx" or all(clean_npm_command(child[3]) == "exec" for child in started):
+        # A wrapper runs nothing of its own from a folder, and each npx it started has its own turn in this loop.
+        if kind != "npx" or clean_npx_wrapper(command) and all(child[3].split()[:2] == CLEAN_NPX_TITLE for child in started):
             continue
         pending = list(started)
         while pending:
