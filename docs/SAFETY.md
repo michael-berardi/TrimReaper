@@ -66,6 +66,7 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
     folder keeps it. The escapes `lsof` prints (`\n`, `^A`, `\xc3`) are undone. A name that can be read in two ways counts for both;
     one with too many readings refuses the pass (`probe-failed:lsof-name-undecodable`). A command line is searched for the folder's
     name in every form `ps` can print it, and as it is, so text that looks like an escape (`LLVM-18`) still matches.
+    The name also counts right after an option or punctuation (`-I/path`, `(cd /path)`, `>/path/file`, a backquote, a comma).
 12. **Archive** (expired folders with unsaved work): bundle, files and manifest are written, read back and verified, then
     the folder is checked again for any change since.
 13. **Last look.** Identity, protected scan, retention and authority are checked once more, retention and authority again after the
@@ -434,6 +435,33 @@ the end of the work, so the folder itself is now read for signs of work, with no
   patterns in the `offload` configuration, not paths in the code; `releaseArtifacts: []` turns the rule off.
 
 The checks run in that order after the job and quiet-time checks, and the first one that applies is the reason in `kept`.
+
+### A change made during a move or a return is kept (0.31.3)
+
+A move to the volume, `offload restore` and the automatic return for a live job follow one rule. The source is the side that is copied
+and then deleted.
+
+1. The state of the source is taken before the first byte is copied: names, types, sizes, link targets, modes, inodes and times of
+   everything in it, the extended attributes of its top, and the markers in it and above it. An attribute change further down shows in
+   the change time.
+2. After the copy, the processes are probed. A source in use stays. Then its state is compared with step 1.
+3. The source is renamed aside, and the other side takes its place.
+4. The processes are probed again, for the source under its new name. No path leads to it now, so when nobody has it open it cannot
+   change any more. Then it is compared a last time. Any difference undoes the swap.
+5. The source is deleted file by file, each one only while it is still as in step 1. The first difference stops the removal.
+
+Any difference keeps both sides, and the error says so. A copy that was written to in the short time it was in place is kept as
+`.offload-<name>.superseded-<time>`. TrimReaper never deletes such a folder: compare it with the current one and remove it yourself.
+
+**After a kill.** The names `.offload-<name>.old`, `.returning`, `.restoring` and `.splitting` mark a swap that was not finished. The next
+`offload run` looks for them first, and so does `offload restore <path>`. The source gets its place back when the copy never got there.
+When the copy has the place, the source goes only if the copy holds every entry of it with the same bytes, mode, attributes and link
+target; else both are kept. Nothing is recovered while the volume is not mounted, and the pruners leave these folders alone
+(`swap-unfinished`).
+
+**Limits.** `lsof` without root sees only your own processes. A write through a memory map may not move the file's times until it is
+flushed. A sudden power loss is not covered by a test. On a volume that keeps time in whole seconds (HFS+), a return waits up to a few
+seconds so that no two changes share one time.
 
 ## Reclaim rules (0.20.0)
 

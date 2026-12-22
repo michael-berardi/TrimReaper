@@ -1461,8 +1461,11 @@ def reap_lsof_names(value: str) -> list[str]:
 
 
 REAP_PS_BYTE = re.compile(r"\\([0-3][0-7]{2})|(M-?)?\^([?-_])|M-([!-~])")
-REAP_PS_BEFORE = r"""(?:^|(?<=[\s='":])|(?<=\\01[1-5])|(?<=\\[02]40)|(?<=\^[i-m]))"""   # a path starts here, also after an escaped line break or space
-REAP_PS_AFTER = r"""(?=$|[/\s'",;:]|\\01[1-5]|\\[02]40|\^[i-m])"""
+# Where a path can start: at a line's start, after a space or quote, after punctuation no folder name is expected to end with (`>/x`, `(/x`,
+# `,/x`, a backquote), after `file://`, glued to an option (`-I/x`, `--dir/x`), and after an escaped line break or space.
+REAP_PS_BEFORE = r"""(?:^|(?<=[\s!"&'(,:;<=>@\[`{|])|(?<=://)|(?:^|(?<=[\s!"&'(,:;<=>`{|]))-[\w.+-]*|(?<=\\01[1-5])|(?<=\\[02]40)|(?<=\^[i-m]))"""
+# Where its name can end: `/`, a space, a quote (also `\"`), or punctuation a longer name is not expected to go on with.
+REAP_PS_AFTER = r"""(?=$|[/\s!"$&'),*:;<=>?\[\]`{|}]|\\["'`]|\\01[1-5]|\\[02]40|\^[i-m])"""
 
 
 def reap_ps_text(text: str) -> str:

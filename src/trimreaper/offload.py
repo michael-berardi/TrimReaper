@@ -36,6 +36,8 @@ number (J-0042) from each child's name and asks `jobStatusCommand`, which prints
 """
 from __future__ import annotations
 
+import ctypes
+import errno
 import fcntl
 import json
 import os
@@ -43,6 +45,7 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -55,8 +58,11 @@ WALK_ENTRIES = 400_000
 WALK_SECONDS = 20
 MODEL_WEIGHT_EXTS = (".gguf", ".safetensors")
 PARTIAL_RE = re.compile(r"^\.offload-(?P<name>.+?)(?:\.(?P<pid>\d+))?\.partial$")
+# What a killed run can leave: the original of a move, the copy of a return, the overflow folder of a return, a link being split.
+UNFINISHED_RE = re.compile(r"^\.offload-(?P<name>.+)\.(?:old|restoring|returning|splitting)$")
 PARTIAL_QUIET_SECONDS = 3600
 PARTIAL_SCAN_DEPTH = 4
+COARSE_TIME_NS = 2_000_000_000
 JOB_NAME = re.compile(r"[Jj]-?(\d{4,5})")
 FINISHED = {"done", "failed", "cancelled"}
 LIVE = {"queued", "approved", "running", "blocked"}  # parked and interrupted jobs are idle: the quiet rule decides
@@ -467,7 +473,8 @@ def parent_active(item: dict, quiet: float, table: dict, now: float, shared: dic
     return None
 
 
-def candidates(cfg: dict) -> list[dict]:
+def candidates(cfg: dict, repair: bool = True, notes: list | None = None) -> list[dict]:
+    """Every folder the sources name. With `repair`, links made by an earlier version are split or copied back on the way."""
     home = host.reap_home()
     items = []
     for source in cfg["sources"]:
@@ -483,11 +490,17 @@ def candidates(cfg: dict) -> list[dict]:
             items += [{"path": p, "owner": p.name, **common} for p in sorted(base.iterdir())]
         else:
             for folder in sorted(base.iterdir()):
-                if folder.is_symlink():
-                    split_link(folder, cfg)
+                if repair and folder.is_symlink():
+                    try:
+                        split_link(folder, cfg)
+                    except (host.HostError, OSError) as error:
+                        if notes is None:
+                            raise
+                        notes.append({"path": str(folder), "error": str(error)})
                 if folder.is_symlink() or not folder.is_dir():
                     continue
-                heal_file_links(folder, cfg)
+                if repair:
+                    heal_file_links(folder, cfg, notes)
                 shared = {"peers": {}}
                 made = [{"path": p, "owner": folder.name, "parent": folder, "siblings": shared, **common}
                         for p in sorted(folder.iterdir()) if p.is_dir() and not p.is_symlink()]
@@ -495,6 +508,8 @@ def candidates(cfg: dict) -> list[dict]:
                 items += made
     out = []
     for item in items:
+        if item["path"].name.startswith(".offload-"):
+            continue  # ours: an unfinished swap, or a folder set aside because it differs
         try:
             item["rel"] = item["path"].relative_to(home)
         except ValueError:
@@ -503,41 +518,44 @@ def candidates(cfg: dict) -> list[dict]:
     return out
 
 
-def heal_file_links(folder: Path, cfg: dict) -> None:
-    """A link to a single file inside a kept folder (made by an earlier version) is replaced by the file itself."""
-    root = str(cfg["root"])
+def heal_file_links(folder: Path, cfg: dict, notes: list | None = None) -> None:
+    """A link to a single file inside a kept folder (made by an earlier version) is replaced by the file itself, under the rule of
+    `restore`. A file that cannot come back now stays a link, and `notes` says why."""
     for entry in sorted(folder.iterdir()):
-        if entry.is_symlink() and os.readlink(entry).startswith(root) and os.path.isfile(entry):
-            target = Path(os.readlink(entry))
-            partial = folder / f".offload-{entry.name}.restoring"
-            shutil.copy2(target, partial)
-            if partial.stat().st_size != target.stat().st_size:
-                partial.unlink()
-                raise host.HostError(f"copy of {target} does not match; the link was left in place")
-            entry.unlink()
-            os.rename(partial, entry)
-            target.unlink()
-            core.reap_receipt({"kind": "offload-file-restored", "path": str(entry), "from": str(target)})
+        if entry.is_symlink() and entry.is_file() and in_root(cfg, os.readlink(entry)):
+            try:
+                copy_back(entry, Path(os.readlink(entry)))
+            except (host.HostError, core.ReapRefused, OSError) as error:
+                if notes is None:
+                    raise
+                notes.append({"path": str(entry), "error": str(error)})
 
 
 def split_link(folder: Path, cfg: dict) -> None:
-    """A whole-folder link from an earlier version becomes a real folder holding one link per entry; nothing is copied."""
+    """A whole-folder link from an earlier version becomes a real folder holding one link per entry; nothing is removed from the
+    overflow volume. A file that changes while it is copied leaves the link as it was."""
     dest = Path(os.readlink(folder))
-    if not str(dest).startswith(str(cfg["root"])) or not dest.is_dir():
+    if not in_root(cfg, dest) or not dest.is_dir():
         return
-    holding = folder.parent / f".offload-{folder.name}.splitting"
+    holding = beside(folder, "splitting")
     holding.mkdir()
     try:
+        copied = {}
         for entry in sorted(dest.iterdir()):
             if entry.is_symlink():
                 os.symlink(os.readlink(entry), holding / entry.name)
             elif entry.is_dir():
                 os.symlink(entry, holding / entry.name)
             elif entry.is_file():
-                shutil.copy2(entry, holding / entry.name)
+                copied[entry] = tree_state(entry)
+                copy_tree(entry, holding / entry.name)
+        if any(tree_state(entry) != before for entry, before in copied.items()):
+            raise host.HostError(f"{dest} changed while its files were copied; the link was left in place")
         folder.unlink()
         os.rename(holding, folder)
-    except OSError:
+    except (OSError, host.HostError):
+        if not os.path.lexists(folder):
+            os.symlink(dest, folder)
         shutil.rmtree(holding, ignore_errors=True)
         raise
     core.reap_receipt({"kind": "offload-split", "path": str(folder), "from": str(dest)})
@@ -680,18 +698,34 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
     return None
 
 
+def remove_copy(copy: Path, ignore_errors: bool = True) -> None:
+    """Remove a copy of ours that never got a name anyone uses, read-only folders in it included."""
+    try:
+        if copy.is_symlink() or copy.is_file():
+            os.unlink(copy)
+        elif copy.is_dir():
+            os.chmod(copy, 0o700)
+            for current, dirs, _ in os.walk(copy):   # top-down: a folder is opened up before it is listed
+                for name in dirs:
+                    if not os.path.islink(os.path.join(current, name)):
+                        os.chmod(os.path.join(current, name), 0o700)
+            shutil.rmtree(copy)
+    except OSError:
+        if not ignore_errors:
+            raise
+
+
 def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> None:
-    if partial.exists():
-        shutil.rmtree(partial)
+    remove_copy(partial, ignore_errors=False)
     partial.parent.mkdir(parents=True, exist_ok=True)
-    if skip_sockets:
+    if skip_sockets and sys.platform != "darwin":   # cp leaves sockets out on macOS, and keeps the extended attributes rsync drops
         partial.mkdir(parents=True, exist_ok=True)
         result = subprocess.run(
             ["rsync", "-a", "--no-specials", "--no-devices", f"{source}/", f"{partial}/"],
             capture_output=True, text=True, errors="replace",
         )
         if result.returncode:
-            shutil.rmtree(partial, ignore_errors=True)
+            remove_copy(partial)
             raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
         return
     # `cp -pPR`, not `ditto`: ditto folds AppleDouble `._name` files into the copy's metadata, so a tree holding one (an
@@ -699,30 +733,73 @@ def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> Non
     # every name, extended attributes (resource forks included), modes, times and symlinks as links.
     result = subprocess.run(["cp", "-pPR", str(source), str(partial)], capture_output=True, text=True, errors="replace")
     if result.returncode:
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
 
 
+def xattrs(path) -> tuple:
+    """The extended attributes of one entry, never of a link's target. macOS stamps `com.apple.provenance` on its own: left out."""
+    if hasattr(os, "listxattr"):
+        try:
+            return tuple((name, os.getxattr(path, name, follow_symlinks=False)) for name in sorted(os.listxattr(path, follow_symlinks=False)))
+        except OSError as error:
+            if error.errno in (errno.ENOTSUP, errno.EPERM):
+                return ()
+            raise
+    if sys.platform != "darwin":
+        return ()
+    libc, target, nofollow = ctypes.CDLL(None, use_errno=True), os.fsencode(path), 1
+    libc.listxattr.restype = libc.getxattr.restype = ctypes.c_ssize_t
+    libc.listxattr.argtypes = [ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    libc.getxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    def read(call, *head, tail=()) -> bytes:
+        size = call(target, *head, None, 0, *tail, nofollow)
+        buffer = ctypes.create_string_buffer(max(size, 1))
+        size = size if size <= 0 else call(target, *head, buffer, size, *tail, nofollow)
+        if size < 0:
+            code = ctypes.get_errno()
+            if code in (errno.ENOTSUP, errno.EPERM):
+                return b""
+            raise OSError(code, os.strerror(code), str(path))
+        return buffer.raw[:size]
+    names = [name for name in read(libc.listxattr).split(b"\0") if name and name != b"com.apple.provenance"]
+    return tuple((os.fsdecode(name), read(libc.getxattr, name, tail=(0,))) for name in sorted(names))
+
+
 def tree_state(path: Path, *, skip_sockets: bool = False) -> list:
-    """Every entry of a tree, folders and the top (`.`) included, exactly as it is now: relative path, type, size, link target, mode,
-    device, inode, mtime and ctime in nanoseconds. Any change made to the tree changes it. An entry that cannot be read raises."""
+    """Every entry of a tree (or one file), folders and the top (`.`) included, exactly as it is now: relative path, type, size, link
+    target, mode, device, inode, mtime and ctime in nanoseconds; the top also with its extended attributes, because our own rename moves
+    its ctime. Any change made to the tree changes it. An entry that cannot be read raises."""
     def refuse(error):
         raise error
     rows = []
-    def add(rel: str, full: str) -> None:
+    def add(rel: str, full: str, *more) -> None:
         info = os.lstat(full)
         kind = stat.S_IFMT(info.st_mode)
         if skip_sockets and kind == stat.S_IFSOCK:
             return
         rows.append((rel, kind, info.st_size if kind == stat.S_IFREG else 0, os.readlink(full) if kind == stat.S_IFLNK else None,
-                     info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
-    add(".", str(path))
-    for current, dirs, files in os.walk(path, followlinks=False, onerror=refuse):
-        dirs.sort()
-        for name in sorted(files + dirs):
-            full = os.path.join(current, name)
-            add(os.path.relpath(full, path), full)
+                     info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, *more, info.st_ctime_ns))
+    add(".", str(path), xattrs(path))
+    if rows and rows[0][1] == stat.S_IFDIR:
+        for current, dirs, files in os.walk(path, followlinks=False, onerror=refuse):
+            dirs.sort()
+            for name in sorted(files + dirs):
+                full = os.path.join(current, name)
+                add(os.path.relpath(full, path), full)
     return rows
+
+
+def state_before(path: Path, *, skip_sockets: bool = False) -> list:
+    """`tree_state` for the start of a copy. A volume that keeps time in steps (HFS+ one second, exFAT ten milliseconds) cannot tell a
+    change made in the same step from none, so there the tree must be older than the step first."""
+    for _ in range(4):
+        rows = tree_state(path, skip_sockets=skip_sockets)
+        stamps = [stamp for row in rows for stamp in (row[7], row[-1])]
+        if any(stamp % 10_000_000 for stamp in stamps) or max(stamps) < time.time_ns() - COARSE_TIME_NS:
+            return rows
+        time.sleep(COARSE_TIME_NS / 1e9)
+    raise host.HostError(f"{path} keeps changing; nothing was copied")
 
 
 def state_changed(before: list, after: list, *, renamed: bool = False) -> bool:
@@ -760,46 +837,306 @@ def offload_lock():
         os.close(fd)
 
 
-def put_back(path: Path, holding: Path, dest: Path, copied: list, skip_sockets: bool) -> None:
-    """Undo a swap: the original takes its place in home again and the copy goes. A copy that was written to through the new link is
+def in_root(cfg: dict, place) -> bool:
+    """Whether a link's target lies below the overflow root."""
+    return Path(cfg["root"]) in Path(os.path.normpath(place)).parents
+
+
+def beside(path: Path, state: str) -> Path:
+    """The name a folder has while it is being swapped, next to its place."""
+    return path.parent / f".offload-{path.name}.{state}"
+
+
+def in_use(*trees: Path) -> str | None:
+    """Who has one of these trees open, works in it or names it on a command line, by a fresh probe; None when nobody does."""
+    table = core.reap_process_table()
+    try:
+        for tree in trees:
+            real = os.path.join(os.path.realpath(tree.parent), tree.name)
+            for root in dict.fromkeys((str(tree), real)):
+                core.reap_holders(root, root, table)
+    except core.ReapRefused as refused:
+        return str(refused)
+    return None
+
+
+def not_settled(tree: Path, before: list, skip_sockets: bool = False) -> str | None:
+    """Why a tree that was moved aside must stay, None when it may go. No path leads to it any more, so once nobody has it open it cannot
+    change: the processes are asked first, and what they wrote until then shows in the comparison."""
+    held = in_use(tree)
+    if held:
+        return held
+    try:
+        return "changed" if state_changed(before, tree_state(tree, skip_sockets=skip_sockets), renamed=True) else None
+    except OSError as error:
+        return f"unreadable ({error})"
+
+
+def remove_unchanged(tree: Path, before: list, skip_sockets: bool = False) -> None:
+    """Delete a tree entry by entry, each one only while it is still what `before` says. The first difference stops it: a file that
+    changed or is new is never deleted."""
+    gone, opened = set(), {}
+    def drop(call, full: Path) -> None:
+        try:
+            call(full)
+        except PermissionError:   # a read-only folder: made writable only now
+            parent = full.parent
+            if full == tree or parent in opened:
+                raise
+            opened[parent] = stat.S_IMODE(os.lstat(parent).st_mode)
+            os.chmod(parent, opened[parent] | 0o700)
+            call(full)
+    try:
+        for row in reversed(before):
+            full = tree if row[0] == "." else tree / row[0]
+            info = os.lstat(full)
+            same = (stat.S_IFMT(info.st_mode), info.st_dev, info.st_ino) == (row[1], row[5], row[6])
+            if row[1] == stat.S_IFDIR:
+                if not same:
+                    raise host.HostError(f"{full} was replaced")
+                try:
+                    drop(os.rmdir, full)
+                except OSError as error:
+                    left = [entry for entry in full.iterdir()] if error.errno in (errno.ENOTEMPTY, errno.EEXIST) else []
+                    if not left or not skip_sockets or not all(stat.S_ISSOCK(os.lstat(entry).st_mode) for entry in left):
+                        raise
+                    for entry in left:
+                        drop(os.unlink, entry)
+                    drop(os.rmdir, full)
+                opened.pop(full, None)
+                continue
+            now = (info.st_size if row[1] == stat.S_IFREG else 0, os.readlink(full) if row[1] == stat.S_IFLNK else None, info.st_mode, info.st_mtime_ns)
+            moved_ctime = row[0] == "." or (info.st_dev, info.st_ino) in gone   # our rename, or our unlink of another hard link to it
+            if not same or now != (row[2], row[3], row[4], row[7]) or (info.st_ctime_ns != row[-1] and not moved_ctime):
+                raise host.HostError(f"{full} changed")
+            drop(os.unlink, full)
+            gone.add((info.st_dev, info.st_ino))
+    finally:
+        for folder, mode in opened.items():
+            if os.path.lexists(folder):
+                os.chmod(folder, mode)
+
+
+def set_aside(tree: Path, place: Path, why: str) -> Path:
+    """Keep a tree for good under a dot name next to its place. No rule prunes `.offload-*.superseded-*`; the receipt says where it is."""
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    names = (place.parent / f".offload-{place.name}.superseded-{stamp}{more}" for more in ("", *(f"-{n}" for n in range(1, 1000))))
+    aside = next(name for name in names if not os.path.lexists(name))
+    os.rename(tree, aside)
+    core.reap_receipt({"kind": "offload-superseded", "path": str(tree), "to": str(aside), "for": str(place), "why": why})
+    return aside
+
+
+def remove_original(tree: Path, before: list, place: Path, skip_sockets: bool = False) -> None:
+    """The last step of a swap: the side that was moved aside goes. Whatever differs by now is kept and named."""
+    os.sync()   # the copy goes to its disk before the original goes from its own
+    try:
+        remove_unchanged(tree, before, skip_sockets)
+    except (OSError, host.HostError) as error:
+        aside = set_aside(tree, place, str(error))
+        raise host.HostError(f"{place} was swapped, but its original changed while it was removed ({error}); what was left of it is kept at {aside}")
+
+
+def drop_copy(copy: Path, place: Path, scrap: Path, copied: list, skip_sockets: bool = False) -> str:
+    """Undoing a swap: the copy that stood at `place` for a moment goes when nobody wrote to it or has it open; else it is kept. It is
+    removed under the name `scrap` of an unfinished copy, so that a later run removes the rest of it after a kill."""
+    aside = set_aside(copy, place, "the swap was undone")
+    try:
+        why = not_settled(aside, copied, skip_sockets)
+        if why is None:
+            os.rename(aside, scrap)
+            remove_copy(scrap)
+            core.reap_receipt({"kind": "offload-copy-removed", "path": str(aside), "for": str(place)})
+            return ""
+    except (OSError, host.HostError, core.ReapRefused) as error:
+        why = str(error)
+    return f"; the copy was used in that moment ({why}) and is kept at {aside}"
+
+
+def put_back(path: Path, holding: Path, dest: Path, copied: list, skip_sockets: bool) -> str:
+    """Undo a move: the original takes its place in home again and the copy goes. A copy that was written to through the new link is
     set aside instead, as an older copy at the destination is."""
     if not path.is_symlink() or os.readlink(path) != str(dest):
         raise host.HostError(f"{path} changed during the swap and is no longer our link; the original is kept at {holding}, the copy at {dest}")
     path.unlink()
     os.rename(holding, path)
-    try:
-        written = state_changed(copied, tree_state(dest, skip_sockets=skip_sockets), renamed=True)
-    except OSError:
-        written = True
-    if not written:
-        shutil.rmtree(dest, ignore_errors=True)
+    return drop_copy(dest, dest, beside(dest, f"{os.getpid()}.partial"), copied, skip_sockets)
+
+
+def not_covered(part: Path, whole: Path) -> str | None:
+    """The first entry of `part` that `whole` does not hold with the same bytes, mode, extended attributes, time and link target. A killed
+    removal leaves only some entries, so what `whole` has more does not count. Sockets hold no data."""
+    for row in tree_state(part):
+        one, two = (part, whole) if row[0] == "." else (part / row[0], whole / row[0])
+        if row[1] == stat.S_IFSOCK:
+            continue
+        try:
+            info = os.lstat(two)
+        except (FileNotFoundError, NotADirectoryError):
+            return f"{row[0]} is missing there"
+        if stat.S_IFMT(info.st_mode) != row[1]:
+            return f"{row[0]} differs"
+        if row[1] == stat.S_IFLNK:
+            same = os.readlink(two) == row[3]
+        elif row[1] == stat.S_IFDIR:
+            same = info.st_mode | 0o700 == row[4] | 0o700 and xattrs(one) == xattrs(two)   # a killed removal can leave a folder writable
+        else:
+            same = info.st_mode == row[4] and abs(info.st_mtime_ns - row[7]) <= COARSE_TIME_NS and xattrs(one) == xattrs(two)
+        if same and row[1] == stat.S_IFREG:
+            same = info.st_size == row[2]
+            if same:
+                with open(one, "rb") as left, open(two, "rb") as right:
+                    while same and (data := left.read(1 << 20)):
+                        same = data == right.read(1 << 20)
+        if not same:
+            return f"{row[0]} differs"
+    return None
+
+
+def discard_copy(copy: Path) -> None:
+    """Remove an unfinished copy that never had a name anyone uses. A copy tool that outlived its killed parent may still write to it."""
+    if not os.path.lexists(copy):
         return
-    aside = dest.parent / f".offload-{dest.name}.superseded-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    os.rename(dest, aside)
-    core.reap_receipt({"kind": "offload-superseded", "path": str(dest), "to": str(aside), "for": str(path)})
+    held = in_use(copy)
+    if held:
+        raise host.HostError(f"{copy} is still being written ({held}); left for the next run")
+    remove_copy(copy, ignore_errors=False)
+
+
+def finish_removal(part: Path, whole: Path, place: Path) -> str:
+    """After a kill: the side that was moved aside goes when the other side holds all of it, else both are kept."""
+    held = in_use(part)
+    if held:
+        raise host.HostError(f"{part} is left from an interrupted swap and in use ({held}); left for the next run")
+    state = tree_state(part)
+    why = not_covered(part, whole) or not_settled(part, state)
+    if why is None:
+        remove_original(part, state, place)
+        return "the interrupted swap was finished"
+    return f"both sides are kept, they differ ({why}): {set_aside(part, place, why)}"
+
+
+def recover(path: Path, dest: Path) -> list[str]:
+    """Bring a swap that was killed between two steps back to a state with nothing lost; what was done, [] when there was nothing to do.
+    Only with the volume mounted. Every step here can be interrupted too: the next run goes on from there."""
+    old, restoring, splitting, returning = beside(path, "old"), beside(path, "restoring"), beside(path, "splitting"), beside(dest, "returning")
+    exists, done = os.path.lexists, []
+    def is_ours() -> bool:
+        return path.is_symlink() and os.readlink(path) == str(dest)
+    if exists(returning):
+        if exists(dest):
+            done.append(f"two overflow copies: one is kept at {set_aside(returning, dest, 'the other one has its place')}")
+        elif exists(restoring) or not exists(path) or path.is_symlink():   # the copy never got its place
+            if not exists(path):
+                os.symlink(dest, path)
+            os.rename(returning, dest)
+            done.append("the interrupted return was undone")
+        else:
+            done.append(finish_removal(returning, path, dest))
+    for copy in (restoring, splitting):
+        if not exists(copy):
+            continue
+        if exists(dest):
+            if not exists(path):
+                os.symlink(dest, path)
+            discard_copy(copy)
+            done.append("an unfinished copy was removed")
+        elif not exists(path):
+            os.rename(copy, path)
+            done.append("the overflow copy is gone; the copy made from it took its place and may be incomplete")
+        else:
+            done.append(f"the overflow copy is gone; an unfinished copy of it is kept at {set_aside(copy, path, 'the overflow copy is gone')}")
+    if exists(old):
+        if not exists(path) and exists(dest) and not_covered(old, dest) is None:
+            os.symlink(dest, path)   # killed right before the link was made
+        if is_ours() and exists(dest):
+            done.append(finish_removal(old, dest, path))
+        elif not exists(path) or is_ours():
+            if exists(path):
+                path.unlink()
+            os.rename(old, path)
+            done.append("the original took its place again")
+        else:
+            done.append(f"something else has its place; the original is kept at {set_aside(old, path, 'something else has its place')}")
+    for text in done:
+        core.reap_receipt({"kind": "offload-recovered", "path": str(path), "to": str(dest), "what": text})
+    return done
+
+
+def swap_unfinished(path: Path, dest: Path) -> bool:
+    return any(os.path.lexists(place) for place in (beside(path, "old"), beside(path, "restoring"), beside(path, "splitting"), beside(dest, "returning")))
+
+
+def overflow_place(path: Path, cfg: dict) -> Path | None:
+    """Where the overflow copy of a home path is: what its link names, else its mirror below the root."""
+    if path.is_symlink() and in_root(cfg, os.readlink(path)):
+        return Path(os.readlink(path))
+    try:
+        return cfg["root"] / "home" / path.relative_to(host.reap_home())
+    except ValueError:
+        return None
+
+
+def recover_all(cfg: dict, dry_run: bool, only: str | None = None) -> list[dict]:
+    """Look for what a killed run left, in home and on the volume, at every place the sources move, and recover each."""
+    home, root, found, out = host.reap_home(), cfg["root"] / "home", {}, []
+    def listing(folder: Path) -> list[Path]:
+        try:
+            return [] if folder.is_symlink() else sorted(folder.iterdir())
+        except (FileNotFoundError, NotADirectoryError):
+            return []
+    for source in cfg["sources"]:
+        base = host.expand(source["path"])
+        try:
+            rel = base.relative_to(home)
+        except ValueError:
+            continue
+        whole = not source.get("children")
+        folders = {rel.parent if whole else rel}
+        if source.get("keepFolder"):
+            folders |= {rel / entry.name for top in (base, root / rel) for entry in listing(top)
+                        if not entry.name.startswith(".offload-") and entry.is_dir() and not entry.is_symlink()}
+        for folder in sorted(folders):
+            for entry in [*listing(home / folder), *listing(root / folder)]:
+                match = UNFINISHED_RE.match(entry.name)
+                if match and (not whole or match.group("name") == base.name):
+                    found[home / folder / match.group("name")] = None
+    for path in found:
+        if only and str(path) != str(Path(only)):
+            continue
+        if dry_run:
+            out.append({"path": str(path), "what": ["an interrupted swap will be recovered"]})
+            continue
+        try:
+            out.append({"path": str(path), "what": recover(path, overflow_place(path, cfg))})
+        except (host.HostError, core.ReapRefused, OSError) as error:
+            out.append({"path": str(path), "error": str(error)})
+    return out
 
 
 def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     path, dest = item["path"], item["dest"]
     if dry_run:
         return {"path": str(path), "to": str(dest), "bytes": item["bytes"], "moved": False, "reads": item.get("reads")}
+    if swap_unfinished(path, dest):
+        raise host.HostError(f"{path} has an interrupted swap that is not recovered yet; nothing was moved")
     partial = dest.parent / f".offload-{dest.name}.{os.getpid()}.partial"
     core.reap_receipt({"kind": "offload-plan", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
     skip_sockets = bool(item.get("skipSockets"))
-    before = tree_state(path, skip_sockets=skip_sockets)  # before the first byte is copied: the original must still be this at the end
+    before = state_before(path, skip_sockets=skip_sockets)  # before the first byte is copied: the original must still be this at the end
     marks = core.reap_marker_state(str(path))
     try:
         copy_tree(path, partial, **({"skip_sockets": True} if skip_sockets else {}))
         copied = tree_state(partial, skip_sockets=skip_sockets)
         matches = signature(path, state=before) == signature(partial, state=copied)
     except OSError:
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise
     if not matches:
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise host.HostError(f"copy of {path} does not match the original; nothing was removed")
     if tree_stats(path)["newest"] > item["stats"]["newest"]:
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise host.HostError(f"{path} changed during the copy; nothing was removed")
     if cfg is not None and item.get("jobs"):
         job = job_of(item["owner"])
@@ -807,10 +1144,10 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
             try:
                 fresh_state = job_statuses(cfg).get(job)
             except Exception:
-                shutil.rmtree(partial, ignore_errors=True)
+                remove_copy(partial)
                 raise
             if fresh_state is None or fresh_state in LIVE:
-                shutil.rmtree(partial, ignore_errors=True)
+                remove_copy(partial)
                 raise host.HostError(f"{path} was not moved, job {job} became {fresh_state or 'unknown'} during the copy")
     table = core.reap_process_table()
     # The copy can take minutes: a process may have opened the folder since `refusal` checked it, whether or not our own
@@ -818,12 +1155,12 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     try:
         core.reap_holders(str(path), str(path), table)
     except core.ReapRefused:
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise
     active = parent_active(item, item.get("settled", item["quiet"]), table, time.time(),
                          {"regen": {n: p["regenDone"] for n, p in item.get("siblings", {}).get("peers", {}).items() if p.get("regenDone")}})
     if active:  # the copy can take minutes: look at the kept folder again before the original is swapped
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise host.HostError(f"{path} was not moved, the kept folder became active during the copy ({active})")
     if not os.path.islink(path):
         # anything written, marked, retargeted or touched since the copy began, the process probe included, may not be in the copy
@@ -834,10 +1171,10 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
         except OSError:
             changed = True
         if changed:
-            shutil.rmtree(partial, ignore_errors=True)
+            remove_copy(partial)
             raise host.HostError(f"{path} changed after the copy; nothing was removed")
     if os.path.islink(path):
-        shutil.rmtree(partial, ignore_errors=True)
+        remove_copy(partial)
         raise host.HostError(f"{path} was already offloaded concurrently; nothing was moved")
     if not os.path.lexists(partial):
         raise host.HostError(f"partial copy {partial} missing before swap; nothing was moved")
@@ -848,12 +1185,12 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
         # never moved on every pass (0.23.9).
         aside = dest.parent / f".offload-{dest.name}.superseded-{time.strftime('%Y%m%d-%H%M%S')}"
         if os.path.lexists(aside):
-            shutil.rmtree(partial, ignore_errors=True)
+            remove_copy(partial)
             raise host.HostError(f"offload-destination-exists:{dest}: {aside} is taken too; nothing was moved")
         os.rename(dest, aside)
         core.reap_receipt({"kind": "offload-superseded", "path": str(dest), "to": str(aside), "for": str(path)})
     os.rename(partial, dest)
-    holding = path.parent / f".offload-{path.name}.old"
+    holding = beside(path, "old")
     os.rename(path, holding)
     try:
         os.symlink(dest, path)
@@ -874,17 +1211,19 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
                 "error": f"symlink: {sym_err}; rollback: {rb_err}",
             })
         if restored:
-            shutil.rmtree(dest, ignore_errors=True)
+            remove_copy(dest)
         raise
     # Once more, now that no path leads to the original: only a file that was already open can still change it.
     try:
-        changed = state_changed(before, tree_state(holding, skip_sockets=skip_sockets), renamed=True) or core.reap_marker_state(str(path.parent)) != marks[1:]
-    except OSError:
-        changed = True
-    if changed:
-        put_back(path, holding, dest, copied, skip_sockets)
-        raise host.HostError(f"{path} changed during the swap; the original was put back")
-    shutil.rmtree(holding)
+        why = not_settled(holding, before, skip_sockets)
+        if why is None and core.reap_marker_state(str(path.parent)) != marks[1:]:
+            why = "a retention marker changed"
+    except (OSError, core.ReapRefused) as error:
+        why = str(error)
+    if why:
+        kept = put_back(path, holding, dest, copied, skip_sockets)
+        raise host.HostError(f"{path} changed during the swap; the original was put back ({why}){kept}")
+    remove_original(holding, before, path, skip_sockets)
     core.reap_receipt({"kind": "offload-done", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
     return {"path": str(path), "to": str(dest), "bytes": item["bytes"], "moved": True, "reads": item.get("reads")}
 
@@ -976,6 +1315,7 @@ def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None,
     cause = volume_ready(root)
     if cause:
         return {"skipped": cause, "moved": [], "kept": [], "errors": []}
+    recovered = recover_all(cfg, dry_run, only)  # first: an unfinished swap looks like an orphan or a dangling link to the rules below
     statuses = job_statuses(cfg)
     returned = bring_back_live(cfg, statuses, dry_run)
     orphans = prune_orphans(cfg, statuses, dry_run) if not only else {"pruned": [], "prunedBytes": 0, "kept": [], "keptCount": 0, "errors": []}
@@ -990,7 +1330,7 @@ def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None,
         readme = root / "README.txt"
         if not readme.exists():
             readme.write_text(README)
-    items = candidates(cfg)
+    items = candidates(cfg, not dry_run, returned)
     for item in items:
         item["dest"] = root / "home" / item["rel"]
     sized = []
@@ -1040,10 +1380,10 @@ def _offload_pass_body(dry_run: bool, limit_bytes: int | None, only: str | None,
             planned_bytes += item["bytes"]
         except (host.HostError, core.ReapRefused, OSError) as error:
             errors.append(f"{item['path']}: {error}")
-    errors = orphans["errors"] + partials["errors"] + regen["errors"] + errors
+    errors = [f"{r['path']}: {r['error']}" for r in recovered if "error" in r] + orphans["errors"] + partials["errors"] + regen["errors"] + errors
     return {"root": str(root), "dryRun": dry_run, "movedBytes": planned_bytes, "moved": moved,
             "regenerable": {"dryRun": dry_run, "count": len(regen["deleted"]), "bytes": regen["deletedBytes"], "deleted": regen["deleted"][:200],
-                            "kept": regen["kept"][:60], "keptCount": len(regen["kept"])}, "returned": returned, "kept": kept[:60],
+                            "kept": regen["kept"][:60], "keptCount": len(regen["kept"])}, "returned": returned, "recovered": recovered, "kept": kept[:60],
             "keptCount": len(kept), "errors": errors, "disk": host.disk_state(),
             "orphans": {k: orphans[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")},
             "partials": {k: partials[k] for k in ("pruned", "prunedBytes", "kept", "keptCount")}}
@@ -1105,6 +1445,9 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
     for mirror, original, owner, source in mirrors_of(cfg):
         if os.path.lexists(original):
             continue  # still linked (or restored): not an orphan
+        if swap_unfinished(original, mirror):
+            kept.append({"path": str(mirror), "why": "swap-unfinished"})
+            continue
         if owner is not None and owner.exists():
             kept.append({"path": str(mirror), "why": "owner-present-link-missing"})
             continue
@@ -1138,7 +1481,7 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
                 core.reap_receipt({"kind": "offload-prune-kept", "path": str(mirror), "why": marked})
                 continue
             os.rename(mirror, holding)
-            shutil.rmtree(holding)
+            remove_copy(holding, ignore_errors=False)
             core.reap_receipt({"kind": "offload-prune-done", "path": str(mirror), "from": str(original), "bytes": stats["bytes"]})
         except (OSError, core.ReapRefused) as error:
             errors.append(f"{mirror}: {error}")
@@ -1189,7 +1532,7 @@ def bring_back_live(cfg: dict, statuses: dict, dry_run: bool) -> list:
             continue
         if not dry_run:
             try:
-                restore(str(path))
+                copy_back(path, Path(os.readlink(path)))
             except (host.HostError, core.ReapRefused, OSError) as error:
                 back.append({"path": str(path), "error": str(error)})
                 continue
@@ -1327,7 +1670,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
             if is_link:
                 os.unlink(partial)
             else:
-                shutil.rmtree(partial)
+                remove_copy(partial, ignore_errors=False)
             core.reap_receipt({"kind": "offload-partial-prune-done", "path": str(partial), "bytes": size})
         except (OSError, core.ReapRefused) as error:
             errors.append(f"{partial}: {error}")
@@ -1376,6 +1719,9 @@ def prune_dangling(dry_run: bool = False) -> dict:
             continue
         if os.path.lexists(norm):
             continue  # target exists: live offload link
+        if swap_unfinished(link, Path(norm)):
+            kept.append({"path": str(link), "to": target, "why": "swap-unfinished"})
+            continue
         parent = os.path.dirname(norm)
         if os.path.islink(parent) or not os.path.isdir(parent):
             kept.append({"path": str(link), "to": target, "why": "target-parent-missing"})
@@ -1393,7 +1739,7 @@ def prune_dangling(dry_run: bool = False) -> dict:
             pruned.append({"path": str(link), "to": target, "pruned": False})
             continue
         try:
-            if not link.is_symlink() or os.readlink(link) != target or os.path.lexists(norm) or not os.path.isdir(parent):
+            if not link.is_symlink() or os.readlink(link) != target or os.path.lexists(norm) or not os.path.isdir(parent) or swap_unfinished(link, Path(norm)):
                 kept.append({"path": str(link), "to": target, "why": "link-changed-or-target-appeared"})
                 continue
             os.unlink(link)
@@ -1426,24 +1772,76 @@ def status() -> dict:
     return out
 
 
-def restore(path: str) -> dict:
-    target = Path(path).expanduser()
-    if not target.is_symlink():
-        raise host.HostError(f"{target} is not an offloaded link")
-    dest = Path(os.readlink(target))
-    cfg = settings()
-    if not cfg or not str(dest).startswith(str(cfg["root"])):
-        raise host.HostError(f"{target} does not point into the overflow root")
-    if not dest.is_dir():
+def copy_back(target: Path, dest: Path) -> dict:
+    """Bring one folder or file back from the overflow volume, under the rule of `move_one`: the overflow copy goes only when it is what it
+    was before the copy, right before the swap and again after it was moved aside with nobody having it open. Any difference keeps
+    both sides. The caller holds the offload lock."""
+    if not dest.is_dir() and not dest.is_file():
         raise host.HostError(f"{dest} is missing; is the drive mounted?")
-    partial = target.parent / f".offload-{target.name}.restoring"
+    partial, aside = beside(target, "restoring"), beside(dest, "returning")
+    if os.path.lexists(aside):
+        raise host.HostError(f"{target} has an interrupted return that is not recovered yet; the link was left in place")
+    held = in_use(dest)
+    if held:
+        raise host.HostError(f"{target} stays on the overflow volume while it is in use there: {held}")
     core.reap_receipt({"kind": "offload-restore-plan", "path": str(target), "from": str(dest)})
-    copy_tree(dest, partial)
-    if signature(dest) != signature(partial):
-        shutil.rmtree(partial, ignore_errors=True)
-        raise host.HostError("restored copy does not match; the link was left in place")
-    target.unlink()
-    os.rename(partial, target)
-    shutil.rmtree(dest)
+    before, marks = state_before(dest), core.reap_marker_state(str(dest))
+    discard_copy(partial)
+    try:
+        copy_tree(dest, partial)
+        copied = tree_state(partial)
+        if signature(dest, state=before) != signature(partial, state=copied):
+            raise host.HostError("restored copy does not match; the link was left in place")
+        held = in_use(dest, partial)
+        if held:
+            raise host.HostError(f"{target} stays on the overflow volume while it is in use there: {held}")
+        if state_changed(before, tree_state(dest)) or state_changed(copied, tree_state(partial)) or core.reap_marker_state(str(dest)) != marks:
+            raise host.HostError(f"{dest} changed during the copy; the link was left in place and nothing was removed")
+        if not target.is_symlink() or os.readlink(target) != str(dest):
+            raise host.HostError(f"{target} is no longer our link; nothing was removed")
+    except (OSError, host.HostError, core.ReapRefused):
+        remove_copy(partial)
+        raise
+    try:
+        os.rename(dest, aside)
+        os.unlink(target)
+        os.rename(partial, target)
+    except OSError:
+        recover(target, dest)
+        raise
+    try:
+        why = not_settled(aside, before) or (not_covered(aside, target) if aside.is_file() else None)
+        if why is None and core.reap_marker_state(str(dest.parent)) != marks[1:]:
+            why = "a retention marker changed"
+    except (OSError, core.ReapRefused) as error:
+        why = str(error)
+    if why:
+        undone = beside(target, f"superseded-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}")
+        os.rename(target, undone)
+        os.symlink(dest, target)
+        os.rename(aside, dest)
+        raise host.HostError(f"{dest} changed during the swap; the link was put back ({why}){drop_copy(undone, target, partial, copied)}")
+    remove_original(aside, before, dest)
     core.reap_receipt({"kind": "offload-restore-done", "path": str(target), "from": str(dest)})
     return {"restored": str(target)}
+
+
+def restore(path: str) -> dict:
+    target = Path(os.path.abspath(Path(path).expanduser()))
+    cfg = settings()
+    with offload_lock() as acquired:
+        if not acquired:
+            raise host.HostError("offload-busy: another trimreaper offload pass is running")
+        dest = overflow_place(target, cfg) if cfg else None
+        cause = volume_ready(cfg["root"]) if cfg else None
+        recovered = recover(target, dest) if dest and not cause and swap_unfinished(target, dest) else []
+        more = {"recovered": recovered} if recovered else {}
+        if recovered and os.path.lexists(target) and not target.is_symlink():
+            return {"restored": str(target), **more}
+        if not target.is_symlink():
+            raise host.HostError(f"{target} is not an offloaded link")
+        if not cfg or not in_root(cfg, os.readlink(target)):
+            raise host.HostError(f"{target} does not point into the overflow root")
+        if cause:
+            raise host.HostError(f"{target} was not copied back: {cause}")
+        return {**copy_back(target, Path(os.readlink(target))), **more}
