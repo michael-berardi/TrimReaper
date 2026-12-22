@@ -16,7 +16,7 @@ from trimreaper import clean
 class NpxBehindAWrapper(unittest.TestCase):
     def test_an_npx_behind_a_wrapper_that_stays_is_judged_by_its_own_program(self):
         shows, hides = "node /h/.npm/_npx/ab12/node_modules/.bin/server", "some-server"
-        for wrapper in ("/a/.volta/bin/npx -y server", "npx server", "caffeinate -i npx server", "/usr/bin/caffeinate -dims -t 90 /a/bin/npx server",
+        for wrapper in ("/a/.volta/bin/npx -y server", "npx server", "timeout 3600 /a/bin/npx server",
                         "timeout 90m npx server"):
             wrapped = ((10, 1, 5 * HOUR, wrapper), (11, 10, 5 * HOUR, "npm exec server"))
             with self.subTest(wrapper=wrapper):
@@ -42,13 +42,13 @@ class NpxBehindAWrapper(unittest.TestCase):
                                                      (12, 11, 5 * HOUR, "worker"), (13, 11, 5 * HOUR, shows)),
             "npx as a script of node": ps((10, 1, 5 * HOUR, "node /l/npm/bin/npx-cli.js pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
                                           (12, 11, 5 * HOUR, shows)),
-            "a child that only looks like npx": ps((10, 1, 5 * HOUR, "caffeinate -i npx pkga"), (11, 10, 5 * HOUR, "pkga npx pkgb")),
+            "a child that only looks like npx": ps((10, 1, 5 * HOUR, "timeout 1h npx pkga"), (11, 10, 5 * HOUR, "pkga npx pkgb")),
             **{f"a shell, which may have run another npx before: {shell}": ps((10, 1, 5 * HOUR, shell), (11, 10, 5 * HOUR, "npm exec pkgb"),
                                                                               (12, 11, 5 * HOUR, shows))
                for shell in ("sh -c npx pkga && npx pkgb", "/bin/zsh -c npx pkga; (worker & exec npx pkgb)", "bash /h/bin/npx pkgb", "sh npx.sh",
                              "nohup bash -c npx pkgb", "sudo sh -c npx pkgb", "-zsh -c npx pkga; npx pkgb", "-sh -c npx pkgb", "/a=b/sh -c npx pkgb",
                              "/usr/bin/time -o /h/npx /bin/sh -c npx pkgb", "time npx pkgb", "sudo -u npx sh -c npx pkgb", "sudo -s npx pkgb", "env A=1 npx pkgb",
-                             "timeout -s npx 9 sh -c npx pkgb", "caffeinate -w 12 npx pkgb", "caffeinate -i sh -c npx pkgb", "./npx pkgb", "npx.sh pkgb", "caffeinate -i nice npx pkgb")},
+                             "timeout -s npx 9 sh -c npx pkgb", "caffeinate -w 12 npx pkgb", "caffeinate -i npx pkgb", "caffeinate -i sh -c npx pkgb", "./npx pkgb", "npx.sh pkgb", "caffeinate -i nice npx pkgb")},
         }
         for name, rows in trees.items():
             with self.subTest(name), mock.patch.object(clean, "clean_run", fake_ps([rows])), \

@@ -476,9 +476,9 @@ CLEAN_NPX_TITLE = ["npm", "exec"]   # npm gives its process this title as soon a
 
 
 # A program that starts one npx and stays until it ends, and can do nothing else: a version manager's shim, which is itself called npx, and
-# `caffeinate` or `timeout` with nothing but their plain options in front of npx. Whatever is not exactly one of these is none: a shell or
-# npm may have run something before that still runs from its folder, and an option may take the next word as its value.
-CLEAN_NPX_WRAPPER = re.compile(r"(?:(?:/\S*/)?(?:caffeinate(?: -[dimsu]+)*(?: -t \d+)?|g?timeout \d+[smhd]?) )?(?:/\S*/)?npx(?: |$)")
+# `timeout` with nothing but the time in front of npx. Whatever is not exactly one of these is none: a shell or npm may have run something
+# before that still runs from its folder, and an option may take the next word as its value.
+CLEAN_NPX_WRAPPER = re.compile(r"(?:(?:/\S*/)?g?timeout \d+[smhd]? )?(?:/\S*/)?npx(?: |$)")
 
 
 def clean_npx_wrapper(command: str) -> bool:
