@@ -3,7 +3,7 @@
 ## 0.31.5 (2026-12-22)
 
 - **A file that ended by itself is no error.** On a busy Mac a pass exited 3 and named a few compiler and agent files in the temp folder as `missing:FileNotFoundError:ENOENT`: they were listed and had ended before TrimReaper looked at them. What is gone by then is done. A file or folder that is there and cannot be read is still an error.
-- **An `npx` behind a wrapper no longer keeps the folders `npx` runs programs from.** A version manager's shim or `caffeinate -i npx` counted as an `npx` that hides its program, so those folders stayed as long as it ran. The wrapper is now skipped, and the `npx` it started is judged by its own program. A shell that waits for its `npx` still keeps them, because it may have run something else before.
+- **An `npx` behind a wrapper no longer keeps the folders `npx` runs programs from.** A version manager's shim (Volta) or `caffeinate -i npx` counted as an `npx` that hides its program, so those folders stayed as long as it ran. Such a shim, and `caffeinate` or `timeout` directly in front of `npx`, are now skipped, and the `npx` they started is judged by its own program. Any other command that waits for an `npx`, such as a shell, still keeps the folders, because it may have run something else before.
 
 ## 0.31.4 (2026-12-22)
 
