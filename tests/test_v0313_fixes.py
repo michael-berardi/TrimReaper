@@ -9,13 +9,14 @@ from trimreaper import clean, core
 
 
 class V0313Fixes(Home):
-    def test_dev_tool_caches_include_splash_carl_codex_clack(self):
+    def test_dev_tool_caches_include_splash_carl_clack(self):
         tools = {spec["tool"]: spec for spec in clean.CLEAN_DEV_TOOL_CACHES}
         self.assertIn("splash-prefix-cache", tools)
         self.assertIn("splash", tools["splash-prefix-cache"]["busy"])
         self.assertIn(("Library", "Caches", "Splash", "prefix-cache"), tools["splash-prefix-cache"]["paths"])
         self.assertIn("carl-npm-cache", tools)
-        self.assertIn("codex-plugin-cache", tools)
+        for spec in clean.CLEAN_DEV_TOOL_CACHES:  # installed plugins live there; it is no cache
+            self.assertNotIn((".codex", "plugins", "cache"), spec["paths"])
         self.assertIn("clack-cas", tools)
 
     def test_vm_trim_threshold_covers_under_4gb_colima(self):

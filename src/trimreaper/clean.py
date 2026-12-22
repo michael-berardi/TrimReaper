@@ -1185,7 +1185,6 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "codex-sparkle", "busy": ("codex",), "paths": (("Library", "Caches", "com.openai.codex", "org.sparkle-project.Sparkle"),)},
     {"tool": "splash-prefix-cache", "busy": ("splash",), "paths": (("Library", "Caches", "Splash", "prefix-cache"),)},
     {"tool": "carl-npm-cache", "busy": ("npm", "npx"), "paths": ((".carl", "spill", "cache", "npm"),)},
-    {"tool": "codex-plugin-cache", "busy": ("codex",), "paths": ((".codex", "plugins", "cache"),)},
     {"tool": "clack-cas", "busy": ("clack", "clackc"), "paths": ((".cache", "clack"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
