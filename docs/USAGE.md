@@ -257,7 +257,7 @@ tar -xzf <archive>/files.tar.gz
 
 `trimreaper audit [--min-mb 256] [--budget 30] [--top 25]` runs a read-only, metadata-only, protected-leaf-pruned
 diagnostic across standard developer and macOS roots. It reports writable volume occupancy (`df`), macOS APFS purgeable
-space (`NSURLResourceValues`), local snapshots, swap, launchd schedule status, offload status (including dangling link
+space (`NSURLResourceValues`) and who holds it (the Spotlight index, Photos, downloadable assets), local snapshots, swap, launchd schedule status, offload status (including dangling link
 count), sparse-vs-allocated VM/Docker images, TCC/root-opaque accounting gaps, and per-hog TrimReaper coverage explanations.
 
 ## Moving cold folders to an external drive (offload)

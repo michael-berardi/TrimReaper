@@ -378,7 +378,7 @@ PURGEABLE_NAMES = {"com.apple.metadata.mds.cachedelete": "Spotlight index", "com
                    "com.apple.mobileassetd.cache-delete": "macOS downloadable assets", "com.apple.fspurgeable_data": "purgeable files",
                    "com.apple.cache_delete_app_container_caches": "app caches", "com.apple.TMCacheDelete": "Time Machine snapshots",
                    "com.apple.FileProvider.cache-delete": "cloud files", "com.apple.cloudd.cache-delete": "iCloud"}
-SPOTLIGHT_NOTE = ("the search index, which only an administrator can read or rebuild: `sudo mdutil -E /` empties and rebuilds it. It grows back while "
+SPOTLIGHT_NOTE = ("the search index, which only an administrator can read or rebuild: `sudo mdutil -E /System/Volumes/Data` empties and rebuilds it. It grows back while "
                   "it indexes build and agent folders: add those in System Settings > Spotlight > Search Privacy")
 
 
