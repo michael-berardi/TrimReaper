@@ -7,6 +7,7 @@ images, TCC/root-opaque directories, and explains how TrimReaper's rules and con
 """
 from __future__ import annotations
 
+import json
 import os
 import plistlib
 import pwd
@@ -335,6 +336,78 @@ def _candidate_targets(home: str) -> list[tuple[str, str]]:
     return targets
 
 
+# macOS keeps the list of who holds its purgeable space in a private framework, so the question runs in a child process: an interface that
+# changed in a later macOS ends that child, never the audit. The query only reads; nothing is purged.
+PURGEABLE_SECONDS = 20
+PURGEABLE_MIN_BYTES = 64 << 20
+PURGEABLE_QUERY = r"""
+import ctypes, json, sys
+cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+cd = ctypes.CDLL("/System/Library/PrivateFrameworks/CacheDelete.framework/CacheDelete")
+P, L = ctypes.c_void_p, ctypes.c_long
+for name, args, result in (("CFStringCreateWithCString", [P, ctypes.c_char_p, ctypes.c_uint32], P), ("CFNumberCreate", [P, L, P], P),
+                           ("CFDictionaryCreateMutable", [P, L, P, P], P), ("CFDictionarySetValue", [P, P, P], None),
+                           ("CFDictionaryGetCount", [P], L), ("CFDictionaryGetKeysAndValues", [P, P, P], None), ("CFGetTypeID", [P], L),
+                           ("CFNumberGetTypeID", [], L), ("CFStringGetTypeID", [], L), ("CFNumberGetValue", [P, L, P], ctypes.c_bool),
+                           ("CFStringGetCString", [P, ctypes.c_char_p, L, ctypes.c_uint32], ctypes.c_bool)):
+    getattr(cf, name).argtypes, getattr(cf, name).restype = args, result
+ask = cd.CacheDeleteCopyItemizedPurgeableSpaceWithInfo
+ask.argtypes, ask.restype = [P], P
+text = lambda value: cf.CFStringCreateWithCString(None, value.encode(), 0x08000100)
+keys = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryKeyCallBacks"))
+values = ctypes.addressof(ctypes.c_char.in_dll(cf, "kCFTypeDictionaryValueCallBacks"))
+out = {}
+for urgency in (1, 4):
+    query = cf.CFDictionaryCreateMutable(None, 0, keys, values)
+    cf.CFDictionarySetValue(query, text("CACHE_DELETE_VOLUME"), text(sys.argv[1]))
+    cf.CFDictionarySetValue(query, text("CACHE_DELETE_URGENCY_LIMIT"), cf.CFNumberCreate(None, 9, ctypes.byref(ctypes.c_int(urgency))))
+    answer = ask(query)
+    if not answer:
+        continue
+    count = cf.CFDictionaryGetCount(answer)
+    names, sizes = (P * count)(), (P * count)()
+    cf.CFDictionaryGetKeysAndValues(answer, names, sizes)
+    for name, size in zip(names, sizes):
+        label, number = ctypes.create_string_buffer(512), ctypes.c_int64(0)
+        if cf.CFGetTypeID(name) == cf.CFStringGetTypeID() and cf.CFGetTypeID(size) == cf.CFNumberGetTypeID() \
+                and cf.CFStringGetCString(name, label, 512, 0x08000100) and cf.CFNumberGetValue(size, 4, ctypes.byref(number)):
+            out.setdefault(label.value.decode(), {})[str(urgency)] = number.value
+print(json.dumps(out))
+"""
+PURGEABLE_NAMES = {"com.apple.metadata.mds.cachedelete": "Spotlight index", "com.apple.photolibraryd.cacheDelete": "Photos",
+                   "com.apple.mobileassetd.cache-delete": "macOS downloadable assets", "com.apple.fspurgeable_data": "purgeable files",
+                   "com.apple.cache_delete_app_container_caches": "app caches", "com.apple.TMCacheDelete": "Time Machine snapshots",
+                   "com.apple.FileProvider.cache-delete": "cloud files", "com.apple.cloudd.cache-delete": "iCloud"}
+SPOTLIGHT_NOTE = ("the search index, which only an administrator can read or rebuild: `sudo mdutil -E /` empties and rebuilds it. It grows back while "
+                  "it indexes build and agent folders: add those in System Settings > Spotlight > Search Privacy")
+
+
+def purgeable_services(volume: str) -> dict:
+    """Who holds the purgeable space: `{"services": [...]}` largest first, or `{"error": cause}`. `bytes` is what macOS gives back first,
+    `maxBytes` what it gives back at the highest urgency. 2026-12-22: 44 to 67 GB of Spotlight index was one unnamed part of the unmeasured
+    total, on a disk that no cleanup could bring to its goal."""
+    if os.uname().sysname != "Darwin":
+        return {"error": "macos-only"}
+    try:
+        done = subprocess.run([sys.executable, "-I", "-c", PURGEABLE_QUERY, volume], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                              timeout=PURGEABLE_SECONDS)
+    except subprocess.TimeoutExpired:
+        return {"error": f"timeout-{PURGEABLE_SECONDS}s"}
+    except OSError as error:
+        return {"error": f"not-started:{type(error).__name__}"}
+    if done.returncode != 0:
+        return {"error": f"query-failed:exit-{done.returncode}"}
+    try:
+        answer = json.loads(done.stdout)
+        sizes = {name: (int(row.get("1") or 0), int(row.get("4") or 0)) for name, row in answer.items() if not name.startswith("CACHE_DELETE_")}
+    except (ValueError, TypeError, AttributeError):
+        return {"error": "query-unreadable"}
+    found = [{"name": PURGEABLE_NAMES.get(name, name), "service": name, "bytes": first, "maxBytes": max(first, last),
+              **({"note": SPOTLIGHT_NOTE} if name == "com.apple.metadata.mds.cachedelete" else {})}
+             for name, (first, last) in sizes.items() if max(first, last) >= PURGEABLE_MIN_BYTES]
+    return {"services": sorted(found, key=lambda e: (-e["maxBytes"], e["service"]))}
+
+
 def run_audit(min_mb: int = DEFAULT_MIN_MB, budget_seconds: int = DEFAULT_BUDGET_SECONDS, top: int = DEFAULT_TOP) -> dict:
     """Bounded, read-only top-down disk audit with APFS purgeable space, snapshots, VM images, and per-hog coverage."""
     started = time.monotonic()
@@ -350,6 +423,8 @@ def run_audit(min_mb: int = DEFAULT_MIN_MB, budget_seconds: int = DEFAULT_BUDGET
     disk = host.disk_state()
     volume = disk["path"] if disk and disk.get("path") else "/System/Volumes/Data"
     purgeable = clean.clean_apfs_purgeable(volume) if real_home else None
+    if purgeable:
+        purgeable.update(purgeable_services(volume))
     snapshots = _snapshots(real_home)
     swap = clean.clean_swap_inventory() if real_home else None
     sched = _schedule_state(real_home)
