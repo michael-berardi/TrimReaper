@@ -63,15 +63,16 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
 10. **Plan receipt.** A complete JSON line is appended and flushed to disk (`F_FULLFSYNC` on macOS) before anything goes.
     If it cannot be written, nothing is removed.
 11. **No process.** `lsof` and `ps` are probed fresh: an open file, a working directory or a command line inside the
-    folder keeps it. Names are compared after undoing the escapes `lsof` and `ps` print (`\n`, `^A`, `\xc3`). A name that can be
-    read in two ways counts for both; one with too many readings refuses the pass (`probe-failed:lsof-name-undecodable`).
+    folder keeps it. The escapes `lsof` prints (`\n`, `^A`, `\xc3`) are undone. A name that can be read in two ways counts for both;
+    one with too many readings refuses the pass (`probe-failed:lsof-name-undecodable`). A command line is searched for the folder's
+    name in every form `ps` can print it, and as it is, so text that looks like an escape (`LLVM-18`) still matches.
 12. **Archive** (expired folders with unsaved work): bundle, files and manifest are written, read back and verified, then
     the folder is checked again for any change since.
 13. **Last look.** Identity, protected scan, retention and authority are checked once more, retention and authority again after the
     final process probe.
 14. **Removal.** Descriptor-relative, never following a symlink, never crossing a volume, stopping at any protected name or
     `.git` that appeared since the scan. A read-only folder is made writable only once nothing in it stops the removal, and gets its
-    mode back when the removal stops inside it.
+    mode back when the removal stops inside it or the emptied folder cannot go.
 15. **After.** The identities of protected files next to the item are re-taken. Any difference stops the whole sweep.
     The result receipt is written while the locks are still held.
 

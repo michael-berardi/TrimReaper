@@ -621,11 +621,11 @@ def reap_disk_state(volume: str) -> dict | None:
 def reap_run(argv: list[str], timeout: float, env: dict | None = None, data: str | None = None):
     """Every external probe of the reaper goes through here."""
     if data is None:
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
     with tempfile.TemporaryFile() as handle:  # an anonymous private file as stdin: no pipe to fill, no writer thread to stall
         handle.write(data.encode("utf-8", "surrogateescape"))
         handle.seek(0)
-        return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env, stdin=handle)
+        return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=env, stdin=handle)
 
 
 def reap_probe(argv: list[str], timeout: float = 60, env: dict | None = None, data: str | None = None) -> tuple[int, str]:
@@ -1460,24 +1460,72 @@ def reap_lsof_names(value: str) -> list[str]:
     return list(found)
 
 
-REAP_PS_ESCAPE = re.compile(r"\\([0-3][0-7]{2})|(M-)?\^([?-_])|M-([ -~])|M(\^[?-_])")
+REAP_PS_BYTE = re.compile(r"\\([0-3][0-7]{2})|(M-?)?\^([?-_])|M-([!-~])")
+REAP_PS_BEFORE = r"""(?:^|(?<=[\s='":])|(?<=\\01[1-5])|(?<=\\[02]40)|(?<=\^[i-m]))"""   # a path starts here, also after an escaped line break or space
+REAP_PS_AFTER = r"""(?=$|[/\s'",;:]|\\01[1-5]|\\[02]40|\^[i-m])"""
 
 
 def reap_ps_text(text: str) -> str:
-    """A `ps` command line with the escapes of its non-printable bytes undone (`\\012`, `^A`, `M-C`, `M^@`). They cannot be told from the same
-    characters typed literally, so the caller looks at the line as printed too."""
-    def byte(match) -> bytes:
-        octal, meta, control, high, meta_control = match.groups()
-        if octal:
-            return bytes([int(octal, 8)])
-        if control:
-            return bytes([(ord(control) ^ 0x40) | (0x80 if meta else 0)])
-        return bytes([ord(high) | 0x80]) if high else bytes([(ord(meta_control[1]) ^ 0x40) | 0x80])
-    out, at = b"", 0
-    for match in REAP_PS_ESCAPE.finditer(text):
-        out += text[at:match.start()].encode("utf-8", "surrogateescape") + byte(match)
-        at = match.end()
-    return os.fsdecode(out + text[at:].encode("utf-8", "surrogateescape"))
+    """A `ps` command line with its escapes undone (`\\012`, `^A`, `M-C`, `M^@`): control characters, and bytes above ASCII only where they
+    form a valid UTF-8 character. Everything else stays as printed: the `M-1` of `LLVM-18` is text. An escape cannot be told from the
+    same characters typed literally, so the caller looks at the line as printed too."""
+    def byte(match) -> int:
+        octal, meta, control, high = match.groups()
+        return int(octal, 8) if octal else (ord(control) ^ 0x40) | (0x80 if meta else 0) if control else ord(high) | 0x80
+    out, at = [], 0
+    while match := REAP_PS_BYTE.search(text, at):
+        out.append(text[at:match.start()])
+        at, first, data, end = match.start(), byte(match), b"", match.start()
+        kept = text[at:match.end()] if match[3] else text[at]   # `M^A` stays whole; after another one the next escape may start inside it
+        char = chr(first) if 0 < first < 0x80 else None
+        if char:
+            end = match.end()
+        while not char and len(data) < 4 and (match := REAP_PS_BYTE.match(text, end)):
+            data, end = data + bytes([byte(match)]), match.end()
+            try:
+                char = data.decode("utf-8") if data[0] >= 0x80 else None
+            except UnicodeDecodeError:
+                pass
+        out.append(char or kept)
+        at = end if char else at + len(kept)
+    return "".join(out) + text[at:]
+
+
+def reap_ps_pattern(path: str) -> str:
+    """A regular expression for every way `ps` can print `path`, to be searched in a folded command line. A printable ASCII character is
+    itself, so the `M-1` of a name is never taken for an escape. Any other one is itself, its UTF-8 bytes escaped (C locale), its code
+    point escaped byte by byte (macOS in a UTF-8 locale, for a character it calls non-printable: a zero-width joiner, a new emoji) or
+    a stand-in (`?`, U+FFFD)."""
+    def escaped(data: bytes) -> str:
+        out = ""
+        for value in data:
+            low, meta = value & 0x7F, value > 0x7F
+            shown = re.escape(chr(low ^ 0x40).lower() if low < 0x20 or low == 0x7F else chr(low).lower())
+            plain = (r"m-?\^" if meta else r"\^") + shown if low < 0x20 or low == 0x7F else ("m-" if meta else "-?") + shown
+            out += rf"(?:\\{value:03o}|{plain})"
+        return out
+    def spelled(char: str) -> str:
+        if " " <= char <= "~":
+            return re.escape(char.lower())
+        forms = [re.escape(reap_fold(char)), re.escape(char), "\ufffd{1,4}", r"\?{1,4}"]
+        for other in dict.fromkeys(unicodedata.normalize(form, case) for case in (char, char.lower(), char.upper()) for form in ("NFC", "NFD")):
+            forms.append(escaped(other.encode("utf-8", "surrogateescape")))
+            if not any(0xDC80 <= ord(c) <= 0xDCFF for c in other):
+                forms.append("".join(escaped(ord(c).to_bytes((ord(c).bit_length() + 7) // 8, "big")) for c in other))
+        return "(?:" + "|".join(dict.fromkeys(forms)) + ")"
+    return "|".join(dict.fromkeys("".join(map(spelled, name)) for name in (reap_fold(path), path)))
+
+
+def reap_ps_plain(path: str) -> str:
+    """The part of `path` that every spelling of it in a folded command line starts with: up to its last folder of printable ASCII."""
+    odd = next((at for at, char in enumerate(path) if not " " <= char <= "~"), None)
+    return (path if odd is None else path[:path.rfind("/", 0, odd) + 1]).lower()
+
+
+def reap_ps_names(path: str, text: str) -> bool:
+    """Whether a folded command line holds `path` anywhere, in any way `ps` can print it."""
+    plain = reap_ps_plain(path)
+    return plain in text and (len(plain) == len(path) or re.search(reap_ps_pattern(path), text) is not None)
 
 
 def reap_process_table() -> dict:
@@ -1485,9 +1533,11 @@ def reap_process_table() -> dict:
     this process and its actual ancestors from the same `ps` snapshot (the wrapper that named a path to invoke the reaper);
     cwd and open handles are never skipped except this process's own."""
     ps_box: list = [None, None]
+    # A UTF-8 character type, whatever this process has (none under launchd): names come as they are, not as escaped bytes.
+    ps_env = {**{k: v for k, v in os.environ.items() if k != "LC_ALL"}, "LC_CTYPE": "UTF-8" if os.uname().sysname == "Darwin" else "C.UTF-8"}
     def run_ps():
         try:
-            ps_box[0] = reap_probe(["ps", "-ww", "-axo", "pid=,ppid=,command="], 30)
+            ps_box[0] = reap_probe(["ps", "-ww", "-axo", "pid=,ppid=,command="], 30, ps_env)
         except BaseException as exc:
             ps_box[1] = exc
     ps_thread = threading.Thread(target=run_ps, daemon=True)
@@ -1517,10 +1567,10 @@ def reap_process_table() -> dict:
     if code != 0 or not out.strip():
         raise ReapRefused(f"probe-failed:ps:{code}")
     table = {}
-    for line in out.splitlines():
+    for line in out.split("\n"):  # not splitlines: a name may hold U+2028, which ps prints as it is
         fields = line.split(None, 2)
         if len(fields) >= 2 and fields[0].isdigit() and fields[1].isdigit():
-            table[int(fields[0])] = (int(fields[1]), fields[2].strip() if len(fields) > 2 else "")
+            table[int(fields[0])] = (int(fields[1]), fields[2] if len(fields) > 2 else "")  # a space at the end belongs to the name
     me = os.getpid()
     if me not in table:
         raise ReapRefused("probe-failed:ps:self-missing")
@@ -1574,19 +1624,15 @@ def reap_holders(path: str, root: str, table: dict | None = None) -> None:
     # A command line names a temp folder the way the process was given it (`/var/folders/...`, `/tmp/...`), never the `/private`
     # form this scan resolves to, so both spellings of the root are looked for. The match starts at a path boundary too, so
     # `/var/x` is not found inside `/data/var/x` (and not a second time inside `/private/var/x`).
-    plain = folded.rstrip("/")
-    spellings = tuple({plain, plain[len("/private"):] if plain.startswith("/private/") else reap_fold(reap_private_alias(plain))})
-    patterns = tuple(re.compile(r"""(?:^|(?<=[\s='":]))""" + re.escape(spelling) + r"""(?=$|[/\s'",;:])""") for spelling in spellings)
+    plain = root.rstrip("/")
+    spellings = tuple({plain, plain[len("/private"):] if reap_fold(plain).startswith("/private/") else reap_private_alias(plain)})
+    patterns = tuple((reap_ps_plain(s), re.compile(REAP_PS_BEFORE + "(?:" + reap_ps_pattern(s) + ")" + REAP_PS_AFTER)) for s in spellings)
     commands_folded = table.get("commandsFolded")
-    if commands_folded is not None:
-        for pid, command, text in commands_folded:
-            if any(s in text and pat.search(text) for s, pat in zip(spellings, patterns)):
-                hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
-    else:
-        for pid, command in table["commands"]:
-            text = reap_fold(command)
-            if any(s in text and pat.search(text) for s, pat in zip(spellings, patterns)):
-                hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
+    if commands_folded is None:
+        commands_folded = [(pid, command, reap_fold(command)) for pid, command in table["commands"]]
+    for pid, command, text in commands_folded:
+        if any(start in text and pattern.search(text) for start, pattern in patterns):
+            hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
     if hits:
         raise ReapRefused("in-use:" + ";".join(list(dict.fromkeys(hits))[:4]))
 
@@ -6565,7 +6611,7 @@ def reap_item_holders(item: dict, table: dict | None) -> None:
     for pid, command in table["commands"]:
         folded = reap_fold(command)
         # Unattributed builders are unsafe too: relative paths/environment can hide a detached target.
-        if output in folded or source in folded or (builders.search(folded) and not reap_output_control_agent(pid, command, table, item)):
+        if reap_ps_names(item["path"], folded) or reap_ps_names(item["source"], folded) or (builders.search(folded) and not reap_output_control_agent(pid, command, table, item)):
             raise ReapRefused("in-use:output-command:" + pid)
 
 
@@ -7225,13 +7271,12 @@ def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, a
             else:
                 os.unlink(name, dir_fd=fd)  # a symlink is unlinked, never followed
             tally["removed"] += 1
-    except BaseException:
-        if loosened:  # the folder stays: with the mode it had
+    finally:
+        if loosened:  # always, an emptied folder too: its rmdir may still fail, and needs no permission on the folder itself
             try:
                 os.fchmod(fd, mode)
             except OSError:
                 pass
-        raise
 
 
 def reap_remove_tree(fence: list[tuple[str, int, int]], tally: dict, allow_git: bool = False, templates: frozenset = frozenset(), base: str = "",

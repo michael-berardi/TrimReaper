@@ -1961,13 +1961,8 @@ def clean_temp_files_held(table: dict, roots: list[str]) -> tuple[set, list[str]
 def clean_temp_file_cmd_match(root: str, name: str, cmds: list[str]) -> bool:
     """True when a live process command line references `root/name` under either `/private/...` or plain spelling."""
     full = os.path.join(root, name)
-    candidates = [reap_fold(full)]
-    if full.startswith("/private/"):
-        candidates.append(reap_fold(full[len("/private"):]))
-    for cmd in cmds:
-        if any(c in cmd for c in candidates):
-            return True
-    return False
+    candidates = [full, *([full[len("/private"):]] if full.startswith("/private/") else ())]
+    return any(reap_ps_names(c, cmd) for c in candidates for cmd in cmds)
 
 
 def clean_temp_linked_worktree(repo: str, path: str) -> tuple[str, str] | None:

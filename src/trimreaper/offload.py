@@ -703,18 +703,36 @@ def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> Non
         raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
 
 
-def signature(path: Path, *, skip_sockets: bool = False) -> list:
-    """Relative path, type and size of every entry; two trees with equal signatures hold the same names and sizes."""
+def tree_state(path: Path, *, skip_sockets: bool = False) -> list:
+    """Every entry of a tree, folders and the top (`.`) included, exactly as it is now: relative path, type, size, link target, mode,
+    device, inode, mtime and ctime in nanoseconds. Any change made to the tree changes it. An entry that cannot be read raises."""
+    def refuse(error):
+        raise error
     rows = []
-    for current, dirs, files in os.walk(path, followlinks=False):
+    def add(rel: str, full: str) -> None:
+        info = os.lstat(full)
+        kind = stat.S_IFMT(info.st_mode)
+        if skip_sockets and kind == stat.S_IFSOCK:
+            return
+        rows.append((rel, kind, info.st_size if kind == stat.S_IFREG else 0, os.readlink(full) if kind == stat.S_IFLNK else None,
+                     info.st_mode, info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns))
+    add(".", str(path))
+    for current, dirs, files in os.walk(path, followlinks=False, onerror=refuse):
         dirs.sort()
-        for name in sorted(files + [d for d in dirs if os.path.islink(os.path.join(current, d))]):
+        for name in sorted(files + dirs):
             full = os.path.join(current, name)
-            info = os.lstat(full)
-            if skip_sockets and stat.S_ISSOCK(info.st_mode):
-                continue
-            rows.append((os.path.relpath(full, path), stat.S_IFMT(info.st_mode), info.st_size if stat.S_ISREG(info.st_mode) else 0))
+            add(os.path.relpath(full, path), full)
     return rows
+
+
+def state_changed(before: list, after: list, *, renamed: bool = False) -> bool:
+    """Whether a tree is no longer what it was. With `renamed`, the ctime of its top is left out: our own rename sets it."""
+    return before[1:] != after[1:] or (before[0][:-1] != after[0][:-1] if renamed else before[0] != after[0])
+
+
+def signature(path: Path, *, skip_sockets: bool = False, state: list | None = None) -> list:
+    """What a copy shares with its original: relative path, type, size and link target of every entry, folders included."""
+    return [row[:4] for row in (tree_state(path, skip_sockets=skip_sockets) if state is None else state)]
 
 
 @contextmanager
@@ -742,6 +760,25 @@ def offload_lock():
         os.close(fd)
 
 
+def put_back(path: Path, holding: Path, dest: Path, copied: list, skip_sockets: bool) -> None:
+    """Undo a swap: the original takes its place in home again and the copy goes. A copy that was written to through the new link is
+    set aside instead, as an older copy at the destination is."""
+    if not path.is_symlink() or os.readlink(path) != str(dest):
+        raise host.HostError(f"{path} changed during the swap and is no longer our link; the original is kept at {holding}, the copy at {dest}")
+    path.unlink()
+    os.rename(holding, path)
+    try:
+        written = state_changed(copied, tree_state(dest, skip_sockets=skip_sockets), renamed=True)
+    except OSError:
+        written = True
+    if not written:
+        shutil.rmtree(dest, ignore_errors=True)
+        return
+    aside = dest.parent / f".offload-{dest.name}.superseded-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    os.rename(dest, aside)
+    core.reap_receipt({"kind": "offload-superseded", "path": str(dest), "to": str(aside), "for": str(path)})
+
+
 def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     path, dest = item["path"], item["dest"]
     if dry_run:
@@ -749,15 +786,16 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     partial = dest.parent / f".offload-{dest.name}.{os.getpid()}.partial"
     core.reap_receipt({"kind": "offload-plan", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
     skip_sockets = bool(item.get("skipSockets"))
-    if skip_sockets:
-        copy_tree(path, partial, skip_sockets=True)
-        orig_sig = signature(path, skip_sockets=True)
-        copy_sig = signature(partial, skip_sockets=True)
-    else:
-        copy_tree(path, partial)
-        orig_sig = signature(path)
-        copy_sig = signature(partial)
-    if orig_sig != copy_sig:
+    before = tree_state(path, skip_sockets=skip_sockets)  # before the first byte is copied: the original must still be this at the end
+    marks = core.reap_marker_state(str(path))
+    try:
+        copy_tree(path, partial, **({"skip_sockets": True} if skip_sockets else {}))
+        copied = tree_state(partial, skip_sockets=skip_sockets)
+        matches = signature(path, state=before) == signature(partial, state=copied)
+    except OSError:
+        shutil.rmtree(partial, ignore_errors=True)
+        raise
+    if not matches:
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"copy of {path} does not match the original; nothing was removed")
     if tree_stats(path)["newest"] > item["stats"]["newest"]:
@@ -787,10 +825,17 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     if active:  # the copy can take minutes: look at the kept folder again before the original is swapped
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"{path} was not moved, the kept folder became active during the copy ({active})")
-    if not os.path.islink(path) and signature(path, skip_sockets=skip_sockets) != orig_sig:
-        # a file, or a retention marker, written during the process probe is not in the copy: the original must not go
-        shutil.rmtree(partial, ignore_errors=True)
-        raise host.HostError(f"{path} changed after the copy; nothing was removed")
+    if not os.path.islink(path):
+        # anything written, marked, retargeted or touched since the copy began, the process probe included, may not be in the copy
+        try:
+            stats = tree_stats(path)
+            changed = (state_changed(before, tree_state(path, skip_sockets=skip_sockets)) or core.reap_marker_state(str(path)) != marks
+                       or not stats["complete"] or stats["newest"] > item["stats"]["newest"])
+        except OSError:
+            changed = True
+        if changed:
+            shutil.rmtree(partial, ignore_errors=True)
+            raise host.HostError(f"{path} changed after the copy; nothing was removed")
     if os.path.islink(path):
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"{path} was already offloaded concurrently; nothing was moved")
@@ -831,6 +876,14 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
         if restored:
             shutil.rmtree(dest, ignore_errors=True)
         raise
+    # Once more, now that no path leads to the original: only a file that was already open can still change it.
+    try:
+        changed = state_changed(before, tree_state(holding, skip_sockets=skip_sockets), renamed=True) or core.reap_marker_state(str(path.parent)) != marks[1:]
+    except OSError:
+        changed = True
+    if changed:
+        put_back(path, holding, dest, copied, skip_sockets)
+        raise host.HostError(f"{path} changed during the swap; the original was put back")
     shutil.rmtree(holding)
     core.reap_receipt({"kind": "offload-done", "path": str(path), "to": str(dest), "bytes": item["bytes"], "reads": item.get("reads")})
     return {"path": str(path), "to": str(dest), "bytes": item["bytes"], "moved": True, "reads": item.get("reads")}
@@ -1193,7 +1246,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
     """Remove stale `.offload-*.partial` staging folders/symlinks under `offload.root/home` left behind by interrupted
     copies. Keeps any partial whose embedded PID is still alive, any recent non-PID partial, any partial held open by a
     process, any partial containing a protected leaf (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`), and any partial with a preserving
-    retention marker in it, above it or above the home path it was being copied from."""
+    retention marker in it, above it, above the home path it was being copied from or anywhere inside that original."""
     now = time.time() if now is None else now
     pruned, kept, errors, freed = [], [], [], 0
     table = None
@@ -1225,9 +1278,11 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         def marked() -> str | None:
             why = marker_above(partial, *originals) if is_link else marker_kept(partial, *originals)
             for original in map(os.path.realpath, originals):  # a moved folder is read where its link leads
-                own = core.reap_cache_retention(original) if not why and os.path.isdir(original) else "unmarked"
-                if own not in ("unmarked", core.REAP_DISPOSABLE):
-                    why = f"retention:{own}"
+                if why or not os.path.isdir(original):
+                    continue
+                own = core.reap_cache_retention(original)
+                nested = kept_by_marker(Path(original)) if own in ("unmarked", core.REAP_DISPOSABLE) else own
+                why = f"retention:{nested}" if nested else None
             return why
         size = 0
         if is_dir:
