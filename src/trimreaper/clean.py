@@ -477,7 +477,9 @@ def clean_npm_gate(kind: str) -> None:
         started, below, seen = children.get(pid, []), [], {pid}
         if not started or age < CLEAN_NPM_FETCH_SECONDS:
             raise ReapRefused(f"in-use:npx-may-be-fetching:pid {pid}")
-        if kind != "npx":
+        # Every child is an npx itself: this one is a wrapper that stays (a version manager's shim, `caffeinate -i npx`, a shell). It runs
+        # nothing of its own from a folder, and each of those children has its own turn in this loop.
+        if kind != "npx" or all(clean_npm_command(child[3]) == "exec" for child in started):
             continue
         pending = list(started)
         while pending:
