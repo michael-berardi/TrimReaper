@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.5 (2026-12-22)
+
+- **A file that ended by itself is no error.** On a busy Mac a pass exited 3 and named a few compiler and agent files in the temp folder as `missing:FileNotFoundError:ENOENT`: they were listed and had ended before TrimReaper looked at them. What is gone by then is done. A file or folder that is there and cannot be read is still an error.
+- **An `npx` behind a wrapper no longer keeps the folders `npx` runs programs from.** A version manager's shim, `caffeinate -i npx` or a shell that stays while its `npx` runs counted as an `npx` that hides its program, so those folders stayed as long as it ran. The wrapper is now skipped, and the `npx` it started is judged by its own program.
+
 ## 0.31.4 (2026-12-22)
 
 A 460 GB disk stood at 88% while every tick ran for up to 100 minutes and removed 92 MB. These are the causes.

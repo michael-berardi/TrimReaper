@@ -206,14 +206,16 @@ class Discovery(unittest.TestCase):
             self.assertNotIn("keep", entries[2])
 
     def test_bad_discovery_child_does_not_abort_other_children(self):
-        bad = mock.Mock(path="/synthetic/missing")
-        bad.is_dir.side_effect = FileNotFoundError(errno.ENOENT, "synthetic")
+        gone = mock.Mock(path="/synthetic/missing")
+        gone.is_dir.side_effect = FileNotFoundError(errno.ENOENT, "synthetic")
+        bad = mock.Mock(path="/synthetic/unreadable")
+        bad.is_dir.side_effect = PermissionError(errno.EACCES, "synthetic")
         good = mock.Mock(path="/synthetic/good")
         good.is_dir.return_value = True
         errors = []
-        found = [e.path for e in (bad, good) if clean.clean_directory(e, "fixture", errors)]
+        found = [e.path for e in (gone, bad, good) if clean.clean_directory(e, "fixture", errors)]
         self.assertEqual(found, ["/synthetic/good"])
-        self.assertTrue(errors[0]["error"].startswith("missing:"))
+        self.assertEqual([(e["path"], e["error"].split(":")[0]) for e in errors], [("/synthetic/unreadable", "unreadable")])   # gone is done
 
 
 class AutoGoals(unittest.TestCase):

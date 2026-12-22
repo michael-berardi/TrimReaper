@@ -315,12 +315,19 @@ def clean_os_refusal(error: OSError) -> str:
     return ("missing:" if isinstance(error, FileNotFoundError) else "unreadable:") + reap_named(error)
 
 
+def clean_look_failed(errors: list, label: str, path: str, error: OSError) -> None:
+    """Record why a listed file or folder could not be looked at. One that is gone by now is done, not an error: temp folders change all
+    the time, and a compiler's `*.o.tmp` that ended between the listing and the look made a whole pass exit 3."""
+    if not isinstance(error, FileNotFoundError):
+        clean_error_once(errors, {"clean": label, "path": clean_tilde(str(path)), "error": clean_os_refusal(error)})
+
+
 def clean_scan(path: str, label: str, errors: list) -> list:
     try:
         with os.scandir(path) as scan:
             return list(scan)
     except OSError as error:
-        errors.append({"clean": label, "path": clean_tilde(str(path)), "error": clean_os_refusal(error)})
+        clean_look_failed(errors, label, path, error)
         return []
 
 
@@ -340,7 +347,7 @@ def clean_directory(entry, label: str, errors: list) -> bool:
                 return False  # the enumerated directory vanished before its device probe
         return True
     except OSError as error:
-        clean_error_once(errors, {"clean": label, "path": clean_tilde(entry.path), "error": clean_os_refusal(error)})
+        clean_look_failed(errors, label, entry.path, error)
         return False
 
 
@@ -569,7 +576,7 @@ def clean_main_repos(errors: list) -> list[str]:
                         if entry.is_file(follow_symlinks=False):
                             dot_git = entry
                     except OSError as error:
-                        errors.append({"clean": CLEAN_WORKTREES, "path": clean_tilde(entry.path), "error": clean_os_refusal(error)})
+                        clean_look_failed(errors, CLEAN_WORKTREES, entry.path, error)
             if dot_git is not None:
                 gitdir = clean_pointer_target(dot_git.path)
                 common = os.path.dirname(os.path.dirname(gitdir)) if gitdir else ""
@@ -1722,10 +1729,8 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
             try:
                 with os.scandir(folder) as scan:
                     entries = list(scan)
-            except FileNotFoundError:
-                continue  # removed by its owner since it was listed (a shared temp folder churns): nothing to find, nothing refused
-            except OSError as error:
-                clean_error_once(errors, {"clean": "tagged-caches", "path": clean_tilde(folder), "error": clean_os_refusal(error)})
+            except OSError as error:   # one its owner removed since it was listed is no error: nothing to find, nothing refused
+                clean_look_failed(errors, "tagged-caches", folder, error)
                 continue
             count += len(entries)
             scanned += len(entries)
@@ -2499,7 +2504,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 if not os.path.isdir(root) or os.path.islink(root) or os.lstat(root).st_uid != os.getuid():
                     continue
             except OSError as error:
-                errors.append({"clean": "agent-leftovers", "path": clean_tilde(root), "error": clean_os_refusal(error)})
+                clean_look_failed(errors, "agent-leftovers", root, error)
                 continue
             for child in clean_scan(root, "agent-leftovers", errors):
                 if not sessions and CLEAN_TEMP_SYSTEM.match(child.name):
@@ -2526,7 +2531,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 try:
                     info = child.stat(follow_symlinks=False)
                 except OSError as error:
-                    errors.append({"clean": "agent-leftovers", "path": clean_tilde(child.path), "error": clean_os_refusal(error)})
+                    clean_look_failed(errors, "agent-leftovers", child.path, error)
                     continue
                 if info.st_uid != os.getuid():
                     continue
@@ -2576,7 +2581,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 try:
                     cache_root = reap_canon(cache_root)
                 except OSError as error:
-                    errors.append({"clean": "dev-tool-caches", "path": clean_tilde(cache_root), "error": clean_os_refusal(error)})
+                    clean_look_failed(errors, "dev-tool-caches", cache_root, error)
                     continue
                 for child in sorted(clean_scan(cache_root, "dev-tool-caches", errors), key=lambda c: c.name):
                     if not reap_protected(child.name) and clean_directory(child, "dev-tool-caches", errors):
@@ -2880,7 +2885,7 @@ def clean_cli_release_entries(errors: list, keep: int, add) -> None:
         try:
             versions = clean_release_versions(releases)
         except OSError as error:
-            errors.append({"clean": "cli-releases", "path": clean_tilde(releases), "error": clean_os_refusal(error)})
+            clean_look_failed(errors, "cli-releases", releases, error)
             continue
         self_managed = clean_release_self_managed(releases, [name for _, name in versions])
         if self_managed:   # the tool prunes its own releases (or that cannot be told): every version stays, and the plan says so
@@ -3224,7 +3229,7 @@ def clean_temp_build_entries(errors: list, add) -> None:
                 if child.stat(follow_symlinks=False).st_uid != os.getuid():
                     continue
             except OSError as error:
-                clean_error_once(errors, {"clean": "temp-build-caches", "path": clean_tilde(child.path), "error": clean_os_refusal(error)})
+                clean_look_failed(errors, "temp-build-caches", child.path, error)
                 continue
             if child.name == "node-compile-cache":
                 for version in clean_scan(child.path, "temp-build-caches", errors):
@@ -3935,7 +3940,7 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
             if os.lstat(archive).st_uid != os.getuid():
                 continue
         except OSError as error:
-            errors.append({"clean": "uv", "path": clean_tilde(archive), "error": clean_os_refusal(error)})
+            clean_look_failed(errors, "uv", archive, error)
             continue
         for child in sorted(clean_scan(archive, "uv", errors), key=lambda c: c.name):
             if child.name.startswith(".") or reap_protected(child.name) or not clean_directory(child, "uv", errors):
@@ -3999,7 +4004,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
             try:
                 root = reap_canon(root)
             except OSError as error:
-                errors.append({"clean": spec["name"], "path": clean_tilde(root), "error": clean_os_refusal(error)})
+                clean_look_failed(errors, spec["name"], root, error)
                 continue
             small = None
             threshold = spec.get("minBytes")
