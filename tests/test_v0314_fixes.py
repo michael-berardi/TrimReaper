@@ -298,6 +298,57 @@ class OverflowCursor(Home):
             self.assertEqual(len(self.one_pass(None)[0]), 3, value)
 
 
+class OncePerPass(Home):
+    """What no rung changes is judged once per pass; the look right before a removal is always a new one."""
+
+    def setUp(self):
+        super().setUp()
+        clean.CLEAN_MEMO.data = {}
+        self.addCleanup(setattr, clean.CLEAN_MEMO, "data", None)
+
+    def test_an_overflow_folder_is_judged_once_and_again_before_it_goes(self):
+        path = self.put(self.tmp, "overflow/a/node_modules/x.js").parent
+        entry, looks, verdict = {"name": "overflow-retention", "path": str(path), "regen": "node_modules"}, [], [None]
+        def gates(entry, table):
+            looks.append(table)
+            if verdict[0]:
+                raise core.ReapRefused(verdict[0])
+        with mock.patch.object(clean, "clean_overflow_gates", gates):
+            for _ in range(6):
+                clean.clean_reclaim_gates(entry, EMPTY_TABLE)
+            self.assertEqual(len(looks), 1)
+            verdict[0] = "in-use:cwd:7(node)"   # a process came after the plan
+            with self.assertRaisesRegex(core.ReapRefused, "in-use:cwd"):
+                clean.clean_reclaim_gates(entry, None)
+            self.assertEqual(looks, [EMPTY_TABLE, None])
+            clean.CLEAN_MEMO.data = {}
+            for _ in range(2):
+                with self.assertRaisesRegex(core.ReapRefused, "in-use:cwd"):
+                    clean.clean_reclaim_gates(entry, EMPTY_TABLE)
+            self.assertEqual(len(looks), 3)
+            (path / "x.js").unlink()
+            path.rmdir()
+            with self.assertRaises(FileNotFoundError):   # removed by an earlier rung: no longer a candidate
+                clean.clean_reclaim_gates(entry, EMPTY_TABLE)
+
+    def test_an_idle_walk_is_taken_once_however_long_the_pass_lasts(self):
+        folder = self.put(self.home / "work", "a.txt").parent
+        self.age(folder, 9)
+        clock, walks, real = [0.0], [], clean.clean_newest_change_walk
+        def walk(*args):
+            walks.append(1)
+            return real(*args)
+        with mock.patch.object(clean.time, "monotonic", lambda: clock[0]), mock.patch.object(clean, "clean_newest_change_walk", walk):
+            first = clean.clean_newest_change(str(folder), None)
+            clock[0] = 900.0   # the third rung, long after the 300 s the answer lives between passes
+            self.assertEqual(clean.clean_newest_change(str(folder), None), first)
+            self.assertEqual(len(walks), 1)
+            self.put(folder, "b.txt")
+            self.assertGreater(clean.clean_newest_change(str(folder), None, fresh=True), first)
+            clean.CLEAN_MEMO.data, clock[0] = {}, 9000.0   # the next pass
+            self.assertGreater(clean.clean_newest_change(str(folder), None), first)
+
+
 class BoundedSweeps(Home):
     config_extra = {"scratchRoot": "~/.cache/agent-scratch"}
 

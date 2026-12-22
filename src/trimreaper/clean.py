@@ -689,8 +689,9 @@ def clean_newest_change(path: str, gitdir: str | None, fresh: bool = False) -> f
     unreadable entry or another device: nothing is proved idle then. A planning pass computes each folder once; `fresh` (the
     removal's own recheck) always walks again, so a change made after planning is never hidden by a cached answer."""
     key = (path, gitdir)
-    cached = None if fresh else CLEAN_IDLE_CACHE.get(key)
-    if cached and time.monotonic() - cached[0] < 300:
+    known = None if fresh else clean_memo_get(("idle-walk", key))   # one walk per pass, however long its earlier rungs took
+    cached = known or (None if fresh else CLEAN_IDLE_CACHE.get(key))
+    if cached and (known or time.monotonic() - cached[0] < 300):
         if cached[2]:
             raise CLEAN_IDLE_UNPROVED(cached[2])
         return cached[1]
@@ -699,11 +700,15 @@ def clean_newest_change(path: str, gitdir: str | None, fresh: bool = False) -> f
         newest = clean_newest_change_walk(path, gitdir, clean_idle_walk_seconds(fresh))
     except CLEAN_IDLE_UNPROVED as unproved:
         CLEAN_IDLE_CACHE[key] = (time.monotonic(), None, str(unproved))
+        if not fresh:
+            clean_memo_put(("idle-walk", key), CLEAN_IDLE_CACHE[key])
         raise
     finally:
         if not fresh:
             clean_memo_put("idle-walk-spent", (clean_memo_get("idle-walk-spent") or 0.0) + time.monotonic() - started)
     CLEAN_IDLE_CACHE[key] = (time.monotonic(), newest, None)
+    if not fresh:
+        clean_memo_put(("idle-walk", key), CLEAN_IDLE_CACHE[key])
     return newest
 
 
@@ -3235,7 +3240,9 @@ def clean_reclaim_gates(entry: dict, table: dict | None) -> None:
     if kind == "release-scratch":
         return clean_release_scratch_gates(entry, table)
     if kind == "overflow-retention":
-        return clean_overflow_gates(entry, table)
+        os.lstat(entry["path"])   # gone since an earlier rung: "missing", not that rung's verdict
+        # No rung changes these rules, and the volume is a slow external one: 455 s of a pass went into asking again for every rung.
+        return clean_once(("overflow", entry["path"], entry.get("regen")), lambda: clean_overflow_gates(entry, table), table is None)
     return clean_temp_build_gates(entry, table)
 
 
