@@ -666,6 +666,19 @@ class Worktrees(Home):
         phases = [json.loads(line)["phase"] for line in receipts[0].read_text().splitlines()]
         self.assertEqual(phases, ["plan", "result"])
 
+    def test_a_worktree_on_another_volume_stays(self):
+        """2026-12-22: a repository named a worktree on the overflow drive, the build input of another project. A full home disk made the pass
+        archive and remove it after a day, which freed nothing on the disk that was full."""
+        repo = self.clone("app")
+        path = self.worktree(repo, "app-build-input")
+        with mock.patch.object(clean, "clean_main_repos", return_value=[str(repo)]), mock.patch.object(clean, "clean_home_device", return_value=-1):
+            planned = self.items(self.cli("clean", "--dry-run", "--only", "worktrees"))
+            out = self.items(self.cli("clean", "--only", "worktrees"))
+        self.assertEqual(planned["app-build-input"].get("keep"), "other-volume", planned)
+        self.assertEqual(out["app-build-input"].get("keep"), "other-volume", out)
+        self.assertTrue((path / "README.md").exists())
+        self.assertNotIn("keep", self.items(self.cli("clean", "--dry-run", "--only", "worktrees"))["app-build-input"], "on the home volume it goes")
+
     def test_a_worktree_with_relative_pointers_goes_too(self):
         repo = self.clone("app")
         path = self.worktree(repo, "app-relative", "--relative-paths", "-b", "relative")

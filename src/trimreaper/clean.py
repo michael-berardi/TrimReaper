@@ -1021,6 +1021,10 @@ def clean_worktree_entries(errors: list, skipped: list) -> list[dict]:
                 entry["gitdir"] = clean_worktree_gitdir(repo, path)
                 if not os.path.lexists(path):
                     entry["kind"] = "worktree-entry"  # only the repository's stale registration remains
+                elif os.lstat(path).st_dev != clean_home_device():
+                    # The repository names it, wherever it is. On another volume (the overflow drive, say) removing it frees nothing here,
+                    # and the windows of a full home disk do not hold there: like every other rule, this one stays on the home volume.
+                    entry["keep"] = "other-volume"
             except OSError as error:
                 entry["keep"] = clean_os_refusal(error)
             entries.append(entry)
