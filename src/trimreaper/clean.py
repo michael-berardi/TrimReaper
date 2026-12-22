@@ -316,18 +316,23 @@ def clean_os_refusal(error: OSError) -> str:
 
 
 def clean_look_failed(errors: list, label: str, path: str, error: OSError) -> None:
-    """Record why a listed file or folder could not be looked at. One that is gone by now is done, not an error: temp folders change all
-    the time, and a compiler's `*.o.tmp` that ended between the listing and the look made a whole pass exit 3."""
+    """Record why a file or folder that a listing just named could not be looked at. One that is gone by now is done, not an error: temp
+    folders change all the time, and a compiler's `*.o.tmp` that ended between the listing and the look made a whole pass exit 3. Not for
+    the place a search starts at: that one missing may be a volume that is not there, and stays an error."""
     if not isinstance(error, FileNotFoundError):
         clean_error_once(errors, {"clean": label, "path": clean_tilde(str(path)), "error": clean_os_refusal(error)})
 
 
-def clean_scan(path: str, label: str, errors: list) -> list:
+def clean_scan(path: str, label: str, errors: list, listed: bool = False) -> list:
+    """What a folder holds; `listed` when the folder itself comes from a listing, so that it may be gone by now."""
     try:
         with os.scandir(path) as scan:
             return list(scan)
     except OSError as error:
-        clean_look_failed(errors, label, path, error)
+        if listed:
+            clean_look_failed(errors, label, path, error)
+        else:
+            errors.append({"clean": label, "path": clean_tilde(str(path)), "error": clean_os_refusal(error)})
         return []
 
 
@@ -475,7 +480,7 @@ def clean_npx_wrapper(command: str) -> bool:
     nothing but starters, options and settings. Never npm itself: what it ran may have become another npx (`exec npx b`) and left
     something behind that still runs from the first folder. Nor a program with the word npx among its arguments."""
     words = command.split()
-    if words[:2] == CLEAN_NPX_TITLE:
+    if not words or words[0] == "npm":   # its title, `npm exec` or `npm x`; a wrapper is named by a path or stands in front of it
         return False
     for word in words:
         program = clean_program(word)
@@ -2524,7 +2529,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 if not os.path.isdir(root) or os.path.islink(root) or os.lstat(root).st_uid != os.getuid():
                     continue
             except OSError as error:
-                clean_look_failed(errors, "agent-leftovers", root, error)
+                errors.append({"clean": "agent-leftovers", "path": clean_tilde(root), "error": clean_os_refusal(error)})
                 continue
             for child in clean_scan(root, "agent-leftovers", errors):
                 if not sessions and CLEAN_TEMP_SYSTEM.match(child.name):
@@ -2601,7 +2606,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 try:
                     cache_root = reap_canon(cache_root)
                 except OSError as error:
-                    clean_look_failed(errors, "dev-tool-caches", cache_root, error)
+                    errors.append({"clean": "dev-tool-caches", "path": clean_tilde(cache_root), "error": clean_os_refusal(error)})
                     continue
                 for child in sorted(clean_scan(cache_root, "dev-tool-caches", errors), key=lambda c: c.name):
                     if not reap_protected(child.name) and clean_directory(child, "dev-tool-caches", errors):
@@ -2636,7 +2641,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
             if not str(entry.get("keep") or "").startswith("protected-leaf:"):
                 continue
             parent = entry["path"]
-            for child in clean_scan(parent, "agent-leftovers", errors):
+            for child in clean_scan(parent, "agent-leftovers", errors, listed=True):
                 if reap_protected(child.name) or clean_swift_parent(child.name) or not clean_directory(child, "agent-leftovers", errors):
                     continue
                 manifests = clean_output_manifests(child.name, CLEAN_PROJECT_OUTPUTS)
@@ -2905,7 +2910,7 @@ def clean_cli_release_entries(errors: list, keep: int, add) -> None:
         try:
             versions = clean_release_versions(releases)
         except OSError as error:
-            clean_look_failed(errors, "cli-releases", releases, error)
+            errors.append({"clean": "cli-releases", "path": clean_tilde(releases), "error": clean_os_refusal(error)})
             continue
         self_managed = clean_release_self_managed(releases, [name for _, name in versions])
         if self_managed:   # the tool prunes its own releases (or that cannot be told): every version stays, and the plan says so
@@ -3252,7 +3257,7 @@ def clean_temp_build_entries(errors: list, add) -> None:
                 clean_look_failed(errors, "temp-build-caches", child.path, error)
                 continue
             if child.name == "node-compile-cache":
-                for version in clean_scan(child.path, "temp-build-caches", errors):
+                for version in clean_scan(child.path, "temp-build-caches", errors, listed=True):
                     if not reap_protected(version.name) and clean_directory(version, "temp-build-caches", errors):
                         add("temp-build-caches", version.path, child.path, idleHours=CLEAN_TEMP_BUILD_HOURS)
             elif CLEAN_TEMP_BUILD.match(child.name):
@@ -3960,7 +3965,7 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
             if os.lstat(archive).st_uid != os.getuid():
                 continue
         except OSError as error:
-            clean_look_failed(errors, "uv", archive, error)
+            errors.append({"clean": "uv", "path": clean_tilde(archive), "error": clean_os_refusal(error)})
             continue
         for child in sorted(clean_scan(archive, "uv", errors), key=lambda c: c.name):
             if child.name.startswith(".") or reap_protected(child.name) or not clean_directory(child, "uv", errors):
@@ -4024,7 +4029,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
             try:
                 root = reap_canon(root)
             except OSError as error:
-                clean_look_failed(errors, spec["name"], root, error)
+                errors.append({"clean": spec["name"], "path": clean_tilde(root), "error": clean_os_refusal(error)})
                 continue
             small = None
             threshold = spec.get("minBytes")

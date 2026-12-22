@@ -37,6 +37,8 @@ class NpxBehindAWrapper(unittest.TestCase):
             "that program without its npx": ps((11, 1, 5 * HOUR, "pkga npx pkgb"), (12, 11, 5 * HOUR, "npm exec pkgb"), (13, 12, 5 * HOUR, shows)),
             "exec npx, and a hidden worker left behind": ps((10, 1, 5 * HOUR, "npm exec pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
                                                            (12, 11, 5 * HOUR, "worker"), (13, 11, 5 * HOUR, shows)),
+            "npm x, the same under another name": ps((10, 1, 5 * HOUR, "npm x pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
+                                                     (12, 11, 5 * HOUR, "worker"), (13, 11, 5 * HOUR, shows)),
             "npx as a script of node": ps((10, 1, 5 * HOUR, "node /l/npm/bin/npx-cli.js pkga"), (11, 10, 5 * HOUR, "npm exec pkgb"),
                                           (12, 11, 5 * HOUR, shows)),
             "a child that only looks like npx": ps((10, 1, 5 * HOUR, "sh -c npx pkga"), (11, 10, 5 * HOUR, "pkga npx pkgb")),
@@ -96,8 +98,18 @@ class GoneBetweenListingAndLook(Home):
         errors: list = []
         self.assertFalse(clean.clean_directory(locked, "agent-leftovers", errors))
         with mock.patch.object(clean.os, "scandir", side_effect=PermissionError(errno.EACCES, "synthetic")):
-            self.assertEqual(clean.clean_scan(str(self.tmp), "agent-leftovers", errors), [])
+            self.assertEqual(clean.clean_scan(str(self.tmp), "agent-leftovers", errors, listed=True), [])
         self.assertEqual([e["error"] for e in errors], ["unreadable:PermissionError:EACCES"] * 2)
+
+    def test_a_missing_place_a_search_starts_at_stays_an_error(self):
+        """A temp folder that is a dangling link, or a volume that went away: that is a fault to name, not a file that ended."""
+        for missing in (self.tmp / "gone", self.tmp / "dangling"):
+            (self.tmp / "dangling").unlink(missing_ok=True)
+            (self.tmp / "dangling").symlink_to(self.tmp / "nowhere")
+            errors: list = []
+            with mock.patch.object(clean, "clean_temp_roots", lambda hours=None: [(str(missing), 24)]):
+                clean.clean_extra_entries({"agent-leftovers"}, errors)
+            self.assertEqual([e["error"] for e in errors], ["missing:FileNotFoundError:ENOENT"], missing)
 
 
 if __name__ == "__main__":
