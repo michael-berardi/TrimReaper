@@ -2567,7 +2567,8 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 target = os.path.join(darwin_root, spec["name"])
                 if os.path.isdir(target) and not os.path.islink(target):
                     add("darwin-user-caches", target, darwin_root, tool=spec["name"], busy=spec["busy"], idleHours=darwin_hours)
-    table = reap_process_table() if (entries or ("agent-leftovers" in only and temp_file_candidates)) else None
+    # this plan's own copy: clean_running_in keeps its one look at the running programs in it
+    table = dict(reap_process_table()) if (entries or ("agent-leftovers" in only and temp_file_candidates)) else None
     for entry in entries:
         if "keep" in entry:   # kept at discovery (the newest releases or outputs, an unproved reference search): nothing to probe
             continue
@@ -3915,7 +3916,7 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
                           "tier": "safe", "idleHours": CLEAN_UV_ARCHIVE_IDLE_HOURS, "uvArchive": True})
     if not found:
         return []
-    table = reap_process_table()
+    table = dict(reap_process_table())
     for entry in found:
         try:
             clean_extra_gates(entry, table)

@@ -340,6 +340,17 @@ class OneLookPerPlan(Home):
                     clean.clean_extra_gates(entry)
         self.assertEqual(len(looks), 1 + len(folders))
 
+    def test_the_next_plan_looks_again_even_with_the_same_process_snapshot(self):
+        self.caches(2)
+        snapshot = {"files": [], "commands": []}
+        with mock.patch.object(clean, "reap_process_table", lambda: snapshot), \
+                mock.patch.object(clean, "clean_repo_idle_hours", lambda repo, fresh: 900.0):
+            for name in ("cargo", "rustc"):
+                with mock.patch.object(clean, "clean_running", lambda: {name}):
+                    found = clean.clean_extra_entries({"rust-build-output"}, [])
+                self.assertEqual([e["keep"] for e in found], ["in-use:" + name] * 2)
+        self.assertEqual(sorted(snapshot), ["commands", "files"])
+
     def test_a_fresh_look_ignores_the_shared_one(self):
         table = {"files": [], "commands": [], "programs": set()}
         with mock.patch.object(clean, "clean_running", lambda: {"cargo"}):

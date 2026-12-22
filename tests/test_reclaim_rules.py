@@ -434,7 +434,8 @@ class PackageCaches(Reclaim):
         npm_cache = self.tmp / "npm-cache"
         self.put(npm_cache, "index", b"x" * 4096)
         tools = (self.tool("uv", where=lambda: [str(cache)], largeBytes=1 << 20, minBytes=1 << 10), self.tool("npm", where=lambda: [str(npm_cache)]))
-        with mock.patch.object(clean, "CLEAN_TOOLS", tools), mock.patch.object(clean, "clean_running", lambda: set()):
+        with mock.patch.object(clean, "CLEAN_TOOLS", tools), mock.patch.object(clean, "clean_running", lambda: set()), \
+                mock.patch.object(clean, "clean_ps_rows", lambda: []):   # an npx that runs on this machine is not part of the test
             planned = self.run_clean("uv", "npm", dry=True)
             shown = {i["name"]: i for i in planned["items"]}
             self.assertEqual(shown["uv"]["command"], "uv cache clean")
