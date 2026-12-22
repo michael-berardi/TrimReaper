@@ -18,7 +18,9 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
    `CACHEDIR.TAG`), an expired clone or scratch folder. A separate `markedEvidenceExpiryDays` (5) rule also derives disposable for marked job-cache children strictly after terminal completion plus that window, only with a surviving regular, owned, non-empty `report.md`. Reports, summary/outcome, handoffs, receipts, customer, release/runtime/rollback and protected-archive material stay. A name is a class: a record in any position, a camelCase name, a retained class (customer, release, runtime, rollback, credential, secret, signing, entitlement, keychain, provisioning, certificate, token, key, cloud or OAuth material) and a key, certificate or profile extension are all retained, and a folder holding such a name anywhere below it is kept whole, because a job cache subdirectory is removed as a unit. An evidence marker on the job root may expire its bulky children but the root and marker stay. Other preserving markers still win.
    A preserving marker keeps the whole folder: every parent of an item, up to and including your home (the volume's root for a
    path outside home, never beyond its mount point), is read when the item is listed, in a dry run, and again, with the item's own
-   marker, right before the first byte goes. A marker that appears inside the folder during the removal stops it there. A `disposable`
+   marker, right before the first byte goes. After the last process probe the whole retention question is asked again, and the
+   markers on the item and above it must be exactly those that allowed the removal: one that came, went or was replaced since
+   keeps the item (`retention-changed`). A marker that appears inside the folder during the removal stops it there. A `disposable`
    marker, a cache tag or an expired window further down never outranks it. A parent that cannot be listed, several markers in one
    folder, an unknown label or a marker that is not a plain file of yours count as a preserving marker. The result names the
    folder in `retentionFrom`. The same check guards linked worktrees and their repository entries (a marked main repository keeps the
@@ -61,12 +63,15 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
 10. **Plan receipt.** A complete JSON line is appended and flushed to disk (`F_FULLFSYNC` on macOS) before anything goes.
     If it cannot be written, nothing is removed.
 11. **No process.** `lsof` and `ps` are probed fresh: an open file, a working directory or a command line inside the
-    folder keeps it.
+    folder keeps it. Names are compared after undoing the escapes `lsof` and `ps` print (`\n`, `^A`, `\xc3`). A name that can be
+    read in two ways counts for both; one with too many readings refuses the pass (`probe-failed:lsof-name-undecodable`).
 12. **Archive** (expired folders with unsaved work): bundle, files and manifest are written, read back and verified, then
     the folder is checked again for any change since.
-13. **Last look.** Identity, protected scan, retention and authority are checked once more.
+13. **Last look.** Identity, protected scan, retention and authority are checked once more, retention and authority again after the
+    final process probe.
 14. **Removal.** Descriptor-relative, never following a symlink, never crossing a volume, stopping at any protected name or
-    `.git` that appeared since the scan.
+    `.git` that appeared since the scan. A read-only folder is made writable only once nothing in it stops the removal, and gets its
+    mode back when the removal stops inside it.
 15. **After.** The identities of protected files next to the item are re-taken. Any difference stops the whole sweep.
     The result receipt is written while the locks are still held.
 

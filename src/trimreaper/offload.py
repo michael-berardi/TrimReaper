@@ -92,7 +92,7 @@ def job_statuses(cfg: dict) -> dict:
         return {}
     argv = [str(host.expand(part)) if part.startswith("~/") else part for part in command]
     try:
-        result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+        result = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
         raise host.HostError(f"jobStatusCommand failed to run: {error}")
     if result.returncode:
@@ -278,7 +278,7 @@ _MOUNTS: dict = {}
 def mount_table() -> list[tuple[str, set]]:
     """(mount point, options) of every mounted volume, from `mount`; empty when it cannot be read."""
     try:
-        result = subprocess.run(["mount"], capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["mount"], capture_output=True, text=True, errors="replace", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return []
     rows = []
@@ -688,7 +688,7 @@ def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> Non
         partial.mkdir(parents=True, exist_ok=True)
         result = subprocess.run(
             ["rsync", "-a", "--no-specials", "--no-devices", f"{source}/", f"{partial}/"],
-            capture_output=True, text=True,
+            capture_output=True, text=True, errors="replace",
         )
         if result.returncode:
             shutil.rmtree(partial, ignore_errors=True)
@@ -697,7 +697,7 @@ def copy_tree(source: Path, partial: Path, *, skip_sockets: bool = False) -> Non
     # `cp -pPR`, not `ditto`: ditto folds AppleDouble `._name` files into the copy's metadata, so a tree holding one (an
     # unpacked zip's __MACOSX) never matched its signature and was re-planned every pass and never moved (0.23.9). cp keeps
     # every name, extended attributes (resource forks included), modes, times and symlinks as links.
-    result = subprocess.run(["cp", "-pPR", str(source), str(partial)], capture_output=True, text=True)
+    result = subprocess.run(["cp", "-pPR", str(source), str(partial)], capture_output=True, text=True, errors="replace")
     if result.returncode:
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"copy of {source} failed: {result.stderr.strip()[:300]}")
@@ -787,6 +787,10 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     if active:  # the copy can take minutes: look at the kept folder again before the original is swapped
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"{path} was not moved, the kept folder became active during the copy ({active})")
+    if not os.path.islink(path) and signature(path, skip_sockets=skip_sockets) != orig_sig:
+        # a file, or a retention marker, written during the process probe is not in the copy: the original must not go
+        shutil.rmtree(partial, ignore_errors=True)
+        raise host.HostError(f"{path} changed after the copy; nothing was removed")
     if os.path.islink(path):
         shutil.rmtree(partial, ignore_errors=True)
         raise host.HostError(f"{path} was already offloaded concurrently; nothing was moved")
@@ -1019,25 +1023,8 @@ def mirrors_of(cfg: dict):
 
 
 def kept_by_marker(path: Path) -> str | None:
-    """The first preserving retention marker in a tree, `walk-incomplete` when the bounded walk could not see all of it, else None. Every
-    `.ut-retention-*` name preserves except a `disposable` marker that is a plain file of this user with one link. Nothing is opened."""
-    start, entries, stack = time.time(), 0, [str(path)]
-    while stack:
-        current = stack.pop()
-        try:
-            with os.scandir(current) as it:
-                for entry in it:
-                    entries += 1
-                    if core.reap_fold(entry.name).startswith(core.REAP_MARKER_PREFIX) \
-                            and not core.reap_marker_spares(entry.name, entry.stat(follow_symlinks=False)):
-                        return entry.name
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-        except OSError:
-            return "walk-incomplete"
-        if entries > WALK_ENTRIES or time.time() - start > WALK_SECONDS:
-            return "walk-incomplete"
-    return None
+    """The first preserving retention marker in a tree, `walk-incomplete` when the bounded walk could not see all of it, else None."""
+    return core.reap_marker_inside(str(path), WALK_ENTRIES, WALK_SECONDS)
 
 
 def marker_above(*paths) -> str | None:
@@ -1072,6 +1059,7 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
         if job and statuses.get(job) in LIVE:
             kept.append({"path": str(mirror), "why": f"job-live:{job}"})
             continue
+        allowed_by = core.reap_marker_state(str(mirror))
         marked = marker_kept(mirror, original)
         if marked:
             kept.append({"path": str(mirror), "why": marked})
@@ -1090,6 +1078,8 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
         try:
             core.reap_receipt({"kind": "offload-prune-plan", "path": str(mirror), "from": str(original), "bytes": stats["bytes"]})
             marked = marker_kept(mirror, original)  # again: the scan and the process probe took time
+            if not marked and core.reap_marker_state(str(mirror)) != allowed_by:
+                marked = "retention-changed"
             if marked:
                 kept.append({"path": str(mirror), "why": marked})
                 core.reap_receipt({"kind": "offload-prune-kept", "path": str(mirror), "why": marked})
@@ -1226,16 +1216,26 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         is_dir = stat.S_ISDIR(info.st_mode)
         if not is_link and not is_dir:
             continue
-        original = host.reap_home() / partial.relative_to(cfg["root"] / "home").with_name(match.group("name"))
+        # `.offload-release.1234.partial` is the copy of `release` by process 1234, or the copy of `release.1234` by an older version that
+        # wrote no pid. Only an original of the first name, and none of the second, settles it; otherwise the partial waits like one without a pid.
+        place = host.reap_home() / partial.relative_to(cfg["root"] / "home")
+        originals = [place.with_name(match.group("name")), *([place.with_name(f"{match.group('name')}.{pid_str}")] if pid_str else ())]
+        pid_known = pid_str is not None and os.path.lexists(originals[0]) and not os.path.lexists(originals[1])
+        allowed_by = None if is_link else core.reap_marker_state(str(partial))
         def marked() -> str | None:
-            return marker_above(partial, original) if is_link else marker_kept(partial, original)
+            why = marker_above(partial, *originals) if is_link else marker_kept(partial, *originals)
+            for original in map(os.path.realpath, originals):  # a moved folder is read where its link leads
+                own = core.reap_cache_retention(original) if not why and os.path.isdir(original) else "unmarked"
+                if own not in ("unmarked", core.REAP_DISPOSABLE):
+                    why = f"retention:{own}"
+            return why
         size = 0
         if is_dir:
             stats = tree_stats(partial)
             if not stats["complete"]:
                 kept.append({"path": str(partial), "why": "walk-incomplete"})
                 continue
-            if pid_str is None and now - stats["newest"] < quiet_seconds:
+            if not pid_known and now - stats["newest"] < quiet_seconds:
                 kept.append({"path": str(partial), "why": "recent-partial"})
                 continue
             try:
@@ -1250,7 +1250,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
                 kept.append({"path": str(partial), "why": str(refused)})
                 continue
             size = stats["bytes"]
-        elif pid_str is None and now - changed_entry(info) < quiet_seconds:
+        elif not pid_known and now - changed_entry(info) < quiet_seconds:
             kept.append({"path": str(partial), "why": "recent-partial"})
             continue
         why = marked()
@@ -1263,6 +1263,8 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         try:
             core.reap_receipt({"kind": "offload-partial-prune-plan", "path": str(partial), "bytes": size})
             why = marked()  # again, right before the first byte
+            if not why and not is_link and core.reap_marker_state(str(partial)) != allowed_by:
+                why = "retention-changed"
             if why:
                 kept.append({"path": str(partial), "why": why})
                 core.reap_receipt({"kind": "offload-partial-prune-kept", "path": str(partial), "why": why})

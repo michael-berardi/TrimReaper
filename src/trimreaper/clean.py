@@ -3286,6 +3286,7 @@ def clean_overflow_gates(entry: dict, table: dict | None) -> None:
         if broken:
             raise ReapRefused("git-dir-gone:cannot-prove-untracked")
         clean_regen_gates(path, entry["regen"], table, repo, root=overflow)
+        clean_marker_above(path)
         clean_stale_tree(path, CLEAN_COORD_QUIET_HOURS, fresh=table is None)
         return
     for job in entry["jobs"]:
@@ -3299,6 +3300,7 @@ def clean_overflow_gates(entry: dict, table: dict | None) -> None:
     retention = reap_cache_retention(path)
     if retention not in ("unmarked", REAP_DISPOSABLE, "evidence"):
         raise ReapRefused("retention:" + retention)
+    clean_marker_above(path)  # on the overflow volume: a plan says so too, not only the removal
     found = clean_release_like(path, levels=6)
     if found:
         raise ReapRefused("release-artifact:" + found)
@@ -3888,9 +3890,12 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
             entry["keep"] = reason
             return
     paths = list(entry.get("paths") or entry.get("sizePaths") or [])
+    places = [reap_canon(p) for p in (clean_home(), *(entry.get("paths") or ()), *(entry.get("sizePaths") or ()))]
+    allowed_by = reap_marker_state(*places)
     before_size = clean_measure_paths(paths) if paths else None
     before = clean_free()
-    held = clean_tool_marked(entry)  # after the measuring, which can take a while: the tool removes from here on
+    # after the measuring, which can take a while: the tool removes from here on
+    held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None)
     if held:
         entry["keep"] = held
         return
@@ -3964,10 +3969,20 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
     clean_receipt("plan", entry, run_id, bytes=entry.get("bytes"))
     result = {"checks": []}
     free_before = clean_free()
+    expiring = entry["name"] == "overflow-retention" and not entry.get("regen")  # past its archive window: its evidence marker does not keep it
     try:
         entry.pop("_approved", None)
+        REAP_PROBE.spared = None
+        allowed_by = reap_marker_state(path)
         last_look()
-        clean_marker_above(path)  # whatever the rule's own last look asks, a marked parent keeps the folder
+        spared = reap_spared(path)
+        # Whatever the rule's own last look asked before its probes: a marker on the folder or above it keeps it, and so does any marker
+        # that came, went or was replaced since that look began.
+        if not (expiring and reap_cache_retention(path) == "evidence"):
+            clean_marker_gate(path)
+        clean_marker_above(path)
+        if reap_marker_state(path) != allowed_by or reap_spared_gone(path, spared):
+            raise ReapRefused("retention-changed")
         approved = entry.pop("_approved", None)
         if entry["name"] == "swift-module-caches" and not approved:
             raise ReapRefused("swift-member-proof-missing")
@@ -3977,7 +3992,7 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
         raise ReapRefused(reason)
     reap_remove_and_verify(fence, path, before, result, allow_git, templates=entry.get("templates") or frozenset(),
                            **({"approved": approved} if approved is not None else {}),
-                           **({"evidence": True} if entry["name"] == "overflow-retention" and not entry.get("regen") else {}))
+                           **({"evidence": True} if expiring else {}), spared=spared)
     if result["outcome"] == "deleted" and entry["kind"] == "worktree":
         result["checks"].append(reap_worktree_forget(os.path.join(entry["repo"], ".git"), entry["gitdir"], path))
     elif result["outcome"] == "deleted" and entry.get("linkedWorktrees"):
@@ -4010,6 +4025,7 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
     expected_root = os.lstat(root)
     if stat.S_ISLNK(expected_root.st_mode) or not stat.S_ISDIR(expected_root.st_mode):
         raise ReapRefused("root-not-a-real-directory")
+    allowed_by = reap_marker_state(root)
     clean_marker_gate(root)
     clean_receipt("plan", entry, run_id, bytes=entry.get("bytes"), fileCount=len(files))
     free_before = clean_free()
@@ -4025,6 +4041,8 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
         if (opened.st_dev, opened.st_ino) != (expected_root.st_dev, expected_root.st_ino):
             raise ReapRefused("root-changed")
         clean_marker_gate(root)  # again: the process probe took time
+        if reap_marker_state(root) != allowed_by:
+            raise ReapRefused("retention-changed")
         for name, dev, ino, size, mtime_ns, ctime_ns, blk in files:
             if not name or "/" in name or name in (".", "..") or CLEAN_TEMP_SYSTEM.match(name) or reap_protected(name):
                 skipped_count += 1
@@ -4282,7 +4300,7 @@ def clean_apfs_purgeable(volume: str = "/System/Volumes/Data") -> dict | None:
         cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.POINTER(ctypes.c_int64)]
         cf.CFNumberGetValue.restype = ctypes.c_bool
         cf.CFRelease.argtypes = [ctypes.c_void_p]
-        raw_path = volume.encode("utf-8")
+        raw_path = os.fsencode(volume)
         url = cf.CFURLCreateFromFileSystemRepresentation(None, raw_path, len(raw_path), True)
         if not url:
             return None
@@ -4950,7 +4968,7 @@ def clean_dedupe_private_bytes(path: str):
         # the extended common group (FSOPT_ATTR_CMN_EXTENDED) asks for ATTR_CMNEXT_PRIVATESIZE (0x8) in the fork slot.
         attrs = ctypes.create_string_buffer(struct.pack("<HHIIIII", 5, 0, 0, 0, 0, 0, 0x00000008))
         buf = ctypes.create_string_buffer(64)
-        if libc.getattrlist(path.encode(), attrs, buf, 64, 0x1 | 0x20) != 0:  # FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED
+        if libc.getattrlist(os.fsencode(path), attrs, buf, 64, 0x1 | 0x20) != 0:  # FSOPT_NOFOLLOW | FSOPT_ATTR_CMN_EXTENDED
             return None
         return struct.unpack_from("<Iq", buf.raw, 0)[1]
     except (OSError, AttributeError, struct.error):
@@ -5587,7 +5605,7 @@ def clean_compress_roots(policy: dict, errors: list) -> list[str]:
     return found
 
 
-def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min_bytes: int | None = None):
+def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min_bytes: int | None = None, dry_run: bool = False):
     cutoff = at - idle_days * 86400
     floor = CLEAN_COMPRESS_MIN_BYTES if min_bytes is None else min_bytes
     for root in roots:
@@ -5607,7 +5625,8 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min
             dirs[:] = kept
             for name in files:
                 if CLEAN_COMPRESS_TEMP in name:
-                    clean_compress_stale_temp(os.path.join(folder, name))
+                    if not dry_run:  # a plan removes nothing
+                        clean_compress_stale_temp(os.path.join(folder, name))
                     continue
                 if not name.endswith(CLEAN_COMPRESS_SUFFIXES + CLEAN_COMPRESS_DB_SUFFIXES) or reap_protected(name):
                     continue
@@ -5725,6 +5744,7 @@ def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str 
     dest = path + ".gz"
     if os.path.lexists(dest):
         return "gzip-target-exists"
+    allowed_by = reap_marker_state(os.path.dirname(path))
     temp = f"{path}.{CLEAN_COMPRESS_TEMP}-{os.getpid()}.gz"
     try:
         if clean_compress_identity(os.lstat(path)) != clean_compress_identity(info):
@@ -5774,6 +5794,8 @@ def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str 
         held = clean_compress_marked(os.path.dirname(path))
         if held:
             return held
+        if reap_marker_state(os.path.dirname(path)) != allowed_by:
+            return "retention-changed"
         try:
             os.link(temp, dest)
         except FileExistsError:
@@ -5817,7 +5839,7 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
     min_bytes = policy.get("compressLogsMinBytes", CLEAN_COMPRESS_MIN_BYTES)
     if not isinstance(min_bytes, int) or isinstance(min_bytes, bool) or min_bytes < 0:
         min_bytes = CLEAN_COMPRESS_MIN_BYTES
-    planned = list(clean_compress_candidates(roots, days, now(), min_bytes=min_bytes))
+    planned = list(clean_compress_candidates(roots, days, now(), min_bytes=min_bytes, dry_run=dry_run))
     if not planned:
         return result
     try:

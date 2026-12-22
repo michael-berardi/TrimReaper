@@ -1459,6 +1459,8 @@ class CompressLogs(Home):
         stale = path.with_name(path.name + "." + clean.CLEAN_COMPRESS_TEMP + "-999999")
         stale.write_text("leftover")
         self.run_compress(True)
+        self.assertTrue(stale.exists())   # a dry run removes nothing
+        self.run_compress(False)
         self.assertFalse(stale.exists())
         self.assertTrue(path.exists())
 

@@ -301,9 +301,13 @@ class LastLook(Home):
                     item = self.put(root, "item/deep/blob").parent.parent
                     make(item / rel)
                     entry = {"name": "dev-tool-caches", "kind": "debris", "path": str(item), "root": str(root), "paths": [str(item)], "bytes": 0}
-                    clean.clean_remove_folder(entry, "run", str(root), False, lambda: None)   # even when a rule's own last look says yes
-                    self.assertNotEqual(entry["outcome"], "removed")
-                    self.assertTrue(entry["reason"].startswith("removal-stopped:preserving-marker-appeared:" + (rel or ".")), entry)
+                    if rel:   # even when a rule's own last look says yes
+                        clean.clean_remove_folder(entry, "run", str(root), False, lambda: None)
+                        self.assertNotEqual(entry["outcome"], "removed")
+                        self.assertTrue(entry["reason"].startswith("removal-stopped:preserving-marker-appeared:" + rel), entry)
+                    else:
+                        with self.assertRaisesRegex(core.ReapRefused, "^retention:(customer|ambiguous)$"):
+                            clean.clean_remove_folder(entry, "run", str(root), False, lambda: None)
                     self.assertTrue((item / "deep" / "blob").exists())
                     subprocess.run(["rm", "-rf", str(root)], check=True)
         item = self.put(self.home / "caches", "item/deep/blob").parent.parent

@@ -623,7 +623,7 @@ def reap_run(argv: list[str], timeout: float, env: dict | None = None, data: str
     if data is None:
         return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env)
     with tempfile.TemporaryFile() as handle:  # an anonymous private file as stdin: no pipe to fill, no writer thread to stall
-        handle.write(data.encode("utf-8"))
+        handle.write(data.encode("utf-8", "surrogateescape"))
         handle.seek(0)
         return subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, env=env, stdin=handle)
 
@@ -779,7 +779,7 @@ _REAP_CONFIG_KEYS_MAX = 4096
 def reap_config_keys_for(path: str, text: str) -> list[str]:
     """`reap_config_keys(path)`, remembered by the config's exact text (the text the gate checked, read through the same
     no-follow, size-bounded path). Git is asked again whenever the text differs."""
-    digest = hashlib.blake2b(text.encode("utf-8"), digest_size=32).hexdigest()
+    digest = hashlib.blake2b(text.encode("utf-8", "surrogateescape"), digest_size=32).hexdigest()
     keys = _REAP_CONFIG_KEYS.get(digest)
     if keys is None:
         keys = reap_config_keys(path)
@@ -1427,6 +1427,59 @@ def reap_private_alias(name: str) -> str:
     return "/private" + name if name.startswith(("/var/", "/tmp/", "/etc/")) else name
 
 
+REAP_LSOF_CONTROL = {"b": b"\b", "f": b"\f", "n": b"\n", "r": b"\r", "t": b"\t", "\\": b"\\"}
+REAP_LSOF_ESCAPE = re.compile(r"\\(?:x([0-9a-fA-F]{2})|([bfnrt\\]))")
+REAP_LSOF_READINGS = 64
+
+
+def reap_lsof_names(value: str) -> list[str]:
+    """Every path one `n` field of lsof can stand for. lsof prints a byte it calls non-printable as `\\b \\f \\n \\r \\t`, `\\xNN` or
+    `^X`, and a backslash as `\\\\`, but a caret of the name itself as it is: `^A` is either the control character or those two
+    characters, so both are returned and a folder either one lies in is in use. The text as printed is returned too, for an lsof that
+    does not escape a backslash. A name with more readings than REAP_LSOF_READINGS refuses the probe, never the match."""
+    if "\\" not in value and "^" not in value:
+        return [value]
+    found, todo = {value: None}, [(0, b"")]
+    while todo:
+        at, done = todo.pop()
+        while at < len(value):
+            char = value[at]
+            escape = REAP_LSOF_ESCAPE.match(value, at) if char == "\\" else None
+            if escape:
+                done += bytes([int(escape[1], 16)]) if escape[1] else REAP_LSOF_CONTROL[escape[2]]
+                at = escape.end()
+                continue
+            if char == "^" and value[at + 1:at + 2] and "?" <= value[at + 1] <= "_" and value[at + 1] != "@":  # no path holds a NUL
+                todo.append((at + 2, done + bytes([ord(value[at + 1]) ^ 0x40])))
+                if len(todo) + len(found) > REAP_LSOF_READINGS:
+                    raise ReapRefused("probe-failed:lsof-name-undecodable")
+            done += char.encode("utf-8", "surrogateescape")
+            at += 1
+        if b"\0" not in done:
+            found[os.fsdecode(done)] = None
+    return list(found)
+
+
+REAP_PS_ESCAPE = re.compile(r"\\([0-3][0-7]{2})|(M-)?\^([?-_])|M-([ -~])|M(\^[?-_])")
+
+
+def reap_ps_text(text: str) -> str:
+    """A `ps` command line with the escapes of its non-printable bytes undone (`\\012`, `^A`, `M-C`, `M^@`). They cannot be told from the same
+    characters typed literally, so the caller looks at the line as printed too."""
+    def byte(match) -> bytes:
+        octal, meta, control, high, meta_control = match.groups()
+        if octal:
+            return bytes([int(octal, 8)])
+        if control:
+            return bytes([(ord(control) ^ 0x40) | (0x80 if meta else 0)])
+        return bytes([ord(high) | 0x80]) if high else bytes([(ord(meta_control[1]) ^ 0x40) | 0x80])
+    out, at = b"", 0
+    for match in REAP_PS_ESCAPE.finditer(text):
+        out += text[at:match.start()].encode("utf-8", "surrogateescape") + byte(match)
+        at = match.end()
+    return os.fsdecode(out + text[at:].encode("utf-8", "surrogateescape"))
+
+
 def reap_process_table() -> dict:
     """Every open file (cwd included) and every command line, as of now. Names and pids only. The command lines leave out
     this process and its actual ancestors from the same `ps` snapshot (the wrapper that named a path to invoke the reaper);
@@ -1440,7 +1493,8 @@ def reap_process_table() -> dict:
     ps_thread = threading.Thread(target=run_ps, daemon=True)
     ps_thread.start()
     try:
-        code, out = reap_probe(["lsof", "-n", "-P", "-Fpcfn"], 60)
+        # The C locale: every byte outside ASCII comes escaped, whatever locale this process has, and reap_lsof_names undoes it.
+        code, out = reap_probe(["lsof", "-n", "-P", "-Fpcfn"], 60, {**os.environ, "LC_ALL": "C"})
     finally:
         ps_thread.join()
     if code not in (0, 1) or not out.strip():
@@ -1456,7 +1510,7 @@ def reap_process_table() -> dict:
         elif tag == "f":
             fd = value
         elif tag == "n" and value.startswith("/") and pid != my_pid:  # never count this CLI's own scans
-            files.append((pid, command, fd, reap_canon(value) if fd == "cwd" else value))
+            files.extend((pid, command, fd, reap_canon(name) if fd == "cwd" else name) for name in reap_lsof_names(value))
     if ps_box[1] is not None:
         raise ps_box[1]
     code, out = ps_box[0]
@@ -1474,7 +1528,8 @@ def reap_process_table() -> dict:
     while current in table and current not in ancestors:
         ancestors.add(current)
         current = table[current][0]
-    commands = [(str(number), text) for number, (_, text) in sorted(table.items()) if number not in ancestors]
+    commands = [(str(number), spelled) for number, (_, text) in sorted(table.items()) if number not in ancestors
+                for spelled in dict.fromkeys((text, reap_ps_text(text)))]
     return {
         "files": files,
         "commands": commands,
@@ -1533,7 +1588,7 @@ def reap_holders(path: str, root: str, table: dict | None = None) -> None:
             if any(s in text and pat.search(text) for s, pat in zip(spellings, patterns)):
                 hits.append(f"command-line:{pid}({os.path.basename(command.split()[0]) if command.split() else '?'})")
     if hits:
-        raise ReapRefused("in-use:" + ";".join(hits[:4]))
+        raise ReapRefused("in-use:" + ";".join(list(dict.fromkeys(hits))[:4]))
 
 
 _REAP_ORIG_STAT = os.stat
@@ -1586,12 +1641,14 @@ class ReapReport:
 
     def total(self, sizes: dict) -> int:
         """The bytes of these items ({item: bytes}) together, shared data once."""
-        seen: dict = {}
-        for item in sizes:
-            for clone in self.held.get(item, ()):
-                if item in self.shared[clone][1]:
-                    seen[clone] = seen.get(clone, 0) + 1
-        return sum(size or 0 for size in sizes.values()) - sum(self.shared[clone][0] * (count - 1) for clone, count in seen.items())
+        seen, total = set(), 0
+        for item, size in sizes.items():
+            if not size:
+                continue  # nothing of this item is in the total, so nothing it shares may be taken out of it
+            held = {clone for clone in self.held.get(item, ()) if item in self.shared[clone][1]}
+            total += max(0, size - sum(self.shared[clone][0] for clone in held & seen))
+            seen |= held
+        return total
 
 
 def reap_clone_name(lookup, file: tuple):
@@ -1870,8 +1927,12 @@ def reap_protected_scan(path: str, allow_git: bool = False, markers: bool = Fals
     size_seen = {(root_info.st_dev, root_info.st_ino)} if size_out is not None else None
     size_state = [root_info.st_blocks * 512, None] if size_out is not None else None
     clones = clones or ReapClones()
+    spared: list = []
+    REAP_PROBE.spared = (path, spared)  # the folders this scan passed with a `disposable` marker: the removal asks for it again
     def listing(rel, names):
         current = os.path.join(path, rel) if rel else path
+        if REAP_MARKER_PREFIX + REAP_DISPOSABLE in names:
+            spared.append(rel)
         if expiring_evidence:
             if reap_cache_retention(current) not in ("unmarked", REAP_DISPOSABLE, "evidence"):
                 raise ReapRefused("marked-evidence-preserving-marker:" + (rel or "."))
@@ -2028,16 +2089,20 @@ def reap_cache_retention(path: str) -> str:
 def reap_marker_spares(name: str, info, evidence: bool = False) -> bool:
     """Whether a retention marker lets its folder go: named exactly `.ut-retention-disposable` (with `evidence`, also the evidence
     marker) and a plain file of this user with one link. Every other marker keeps the folder."""
-    return name in (REAP_MARKER_PREFIX + REAP_DISPOSABLE, *((REAP_MARKER_PREFIX + "evidence",) if evidence else ())) \
+    return info is not None and name in (REAP_MARKER_PREFIX + REAP_DISPOSABLE, *((REAP_MARKER_PREFIX + "evidence",) if evidence else ())) \
         and stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
 
 
-def reap_marker_above(path: str, missing_ok: bool = False) -> tuple[str, str] | None:
-    """(retention, folder) of the nearest parent folder of `path` whose marker keeps everything below it, else None. Every parent is
-    read now, up to and including the home folder (the volume's root for a path outside home). A parent that cannot be listed, or whose
-    marker cannot be judged, is `ambiguous` and keeps `path` too. `missing_ok` skips parents that no longer exist."""
+def reap_marker_parents(path: str, missing_ok: bool = False):
+    """The parent folders of `path` whose markers count for it, nearest first: up to and including the home folder, or for a path outside
+    home up to its volume's root (none when `path` is that root). `missing_ok` skips parents that no longer exist."""
     home, current = reap_canon(reap_home()), os.path.abspath(path)
     in_home, volume = reap_inside(current, home), None
+    if not in_home:
+        try:
+            volume = os.lstat(current).st_dev
+        except OSError:
+            pass  # gone or unreadable: the first parent names the volume
     while current != home and os.path.dirname(current) != current:
         current = os.path.dirname(current)
         if missing_ok and not os.path.lexists(current):
@@ -2046,20 +2111,80 @@ def reap_marker_above(path: str, missing_ok: bool = False) -> tuple[str, str] | 
             try:
                 device = os.lstat(current).st_dev
             except OSError:
-                device = volume  # unreadable is not the boundary: judged below
+                device = volume  # unreadable is not the boundary: the reader judges it
             if volume is not None and device != volume:
-                return None  # the last folder read was the volume's root
+                return  # the last folder was the volume's root
             volume = device
-        found = reap_cache_retention(current)
+        yield current
+
+
+def reap_marker_above(path: str, missing_ok: bool = False) -> tuple[str, str] | None:
+    """(retention, folder) of the nearest parent folder of `path` whose marker keeps everything below it, else None. Every parent is
+    read now (reap_marker_parents). A parent that cannot be listed, or whose marker cannot be judged, is `ambiguous` and keeps `path` too."""
+    for folder in reap_marker_parents(path, missing_ok):
+        found = reap_cache_retention(folder)
         if found not in ("unmarked", REAP_DISPOSABLE):
-            return found, current
+            return found, folder
     return None
 
 
-def reap_marker_keeps(path: str) -> tuple[str, str] | None:
-    """(retention, folder) of the marker that keeps `path`: its own, or the nearest one above it. None when neither does."""
+def reap_marker_state(*paths) -> tuple:
+    """The retention markers of these folders and of every parent that counts, exactly as they are now. A remover takes it before it asks
+    whether an item may go and again after its last probe: any difference, a marker that appeared, went or was replaced, keeps the item.
+    Which markers allow a removal is not judged here."""
+    state: dict = {}
+    for path in filter(None, paths):
+        for folder in (path, *reap_marker_parents(path)):
+            if folder in state:
+                continue
+            try:
+                if any(reap_protected(part) for part in Path(folder).parts):
+                    raise OSError("protected")
+                fd = os.open(folder, REAP_ROOT_FLAGS)
+                try:
+                    with os.scandir(fd) as entries:
+                        names = sorted(e.name for e in entries if (e.name[:1] == "." or not e.name.isascii()) and reap_fold(e.name).startswith(REAP_MARKER_PREFIX))
+                    infos = [os.stat(name, dir_fd=fd, follow_symlinks=False) for name in names]
+                finally:
+                    os.close(fd)
+                state[folder] = tuple((n, i.st_ino, i.st_mode, i.st_nlink, i.st_uid) for n, i in zip(names, infos))
+            except OSError:
+                state[folder] = "unreadable"
+    return tuple(state.items())
+
+
+def reap_marker_inside(path: str, entries: int = REAP_WALK_ENTRIES, seconds: float = 20) -> str | None:
+    """The first preserving retention marker anywhere in a tree, `walk-incomplete` when the bounded walk could not see all of it, else
+    None. Every `.ut-retention-*` name preserves except a `disposable` marker that is a plain file of this user with one link. Nothing
+    is opened, no link is followed."""
+    until, listed, stack = time.monotonic() + seconds, 0, [str(path)]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as found:
+                for entry in found:
+                    listed += 1
+                    if reap_fold(entry.name).startswith(REAP_MARKER_PREFIX) and not reap_marker_spares(entry.name, entry.stat(follow_symlinks=False)):
+                        return entry.name
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+        except OSError:
+            return "walk-incomplete"
+        if listed > entries or time.monotonic() > until:
+            return "walk-incomplete"
+    return None
+
+
+def reap_marker_keeps(path: str, inside: bool = False) -> tuple[str, str] | None:
+    """(retention, folder) of the marker that keeps `path`: its own, or the nearest one above it. None when neither does. With `inside`,
+    for a tree that goes whole without the guarded removal, a marker anywhere in it keeps it too."""
     own = reap_cache_retention(path)
-    return (own, path) if own not in ("unmarked", REAP_DISPOSABLE) else reap_marker_above(path)
+    if own not in ("unmarked", REAP_DISPOSABLE):
+        return own, path
+    nested = reap_marker_inside(path) if inside else None
+    if nested:
+        label = reap_fold(nested)[len(REAP_MARKER_PREFIX):] if nested != "walk-incomplete" else ""
+        return label if label in REAP_RETENTION_CLASSES and label != REAP_DISPOSABLE else "ambiguous", path
+    return reap_marker_above(path)
 
 
 def reap_item_marker_above(item: dict, windows: bool = True) -> tuple[str, str] | None:
@@ -3108,7 +3233,7 @@ def reap_archive_clean_partials() -> int:
             try:
                 if not entry.name.startswith(".partial-") or entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                     continue
-                if now() - os.lstat(entry.path).st_mtime > REAP_PARTIAL_SECONDS and not reap_marker_keeps(entry.path):
+                if now() - os.lstat(entry.path).st_mtime > REAP_PARTIAL_SECONDS and not reap_marker_keeps(entry.path, inside=True):
                     shutil.rmtree(entry.path, ignore_errors=True)
                     cleaned += 0 if os.path.lexists(entry.path) else 1
             except OSError:
@@ -3144,7 +3269,7 @@ def reap_archive_supersede(job_dir: str, final: str, clone: str, job: str) -> in
             if info.st_uid != os.getuid() or info.st_mtime >= newest or not isinstance(older, dict) \
                     or older.get("kind") not in REAP_ARCHIVE_KINDS or older.get("path") != clone or older.get("job") != job \
                     or older.get("class") == "agent-scratch" or reap_archive_scratch(entry.path) or reap_archive_sole_since(entry.path) is not None \
-                    or reap_marker_keeps(entry.path):
+                    or reap_marker_keeps(entry.path, inside=True):
                 continue
             shutil.rmtree(entry.path, ignore_errors=True)
             if not os.path.lexists(entry.path):
@@ -5776,7 +5901,7 @@ def reap_changed_identities(before: list[dict]) -> list[str]:
 def reap_queue_lock(project: str) -> Path:
     """The lock file a build queue takes for one project: <queue state>/projects/<name>-<sha256(path)[:16]>.lock."""
     absolute = str(Path(project).expanduser().resolve())
-    digest = hashlib.sha256(absolute.encode("utf-8")).hexdigest()[:16]
+    digest = hashlib.sha256(absolute.encode("utf-8", "surrogateescape")).hexdigest()[:16]
     safe = "".join(c for c in (Path(absolute).name or "project") if c.isalnum() or c in "-_").rstrip("-").lower()[:32]
     return reap_queue_state() / "projects" / f"{safe}-{digest}.lock"
 
@@ -6117,7 +6242,7 @@ def reap_job_items(job: dict, clones: list, audit_dirs: bool = True, deadline: f
 
 def reap_output_registry_present(path: str) -> bool:
     """Cheap capability discovery only; this never grants authority or reads a record."""
-    registry = reap_queue_state() / "output-producers" / (hashlib.sha256(path.encode("utf-8")).hexdigest() + ".json")
+    registry = reap_queue_state() / "output-producers" / (hashlib.sha256(path.encode("utf-8", "surrogateescape")).hexdigest() + ".json")
     try:
         info = os.lstat(registry)
         return stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
@@ -6289,7 +6414,7 @@ def reap_registered_output_ownership(source: str, output: str) -> dict:
     Same-user cooperative exclusion only: not protection against a malicious writer bypassing the queue.
     """
     root = reap_queue_state() / "output-producers"
-    digest = hashlib.sha256(output.encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(output.encode("utf-8", "surrogateescape")).hexdigest()
     path = root / (digest + ".json")
     try:
         fence = reap_fence(str(root), str(reap_queue_state()))
@@ -6984,6 +7109,24 @@ def reap_check_members(fd: int, rel: str, approved: dict, *, recursive: bool) ->
     return names
 
 
+def reap_spared(path: str) -> frozenset:
+    """The folders (relative to `path`) that this thread's last protected scan of `path` passed with a `disposable` marker."""
+    scanned, spared = getattr(REAP_PROBE, "spared", None) or (None, ())
+    return frozenset(spared) if scanned == path else frozenset()
+
+
+def reap_spared_gone(path: str, spared) -> bool:
+    return any(not os.path.lexists(os.path.join(path, rel, REAP_MARKER_PREFIX + REAP_DISPOSABLE)) for rel in spared)
+
+
+def reap_marker_stat(fd: int, name: str):
+    """A marker's own metadata, or None when it cannot be read (it then keeps its folder)."""
+    try:
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except OSError:
+        return None
+
+
 def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, allow_git: bool, templates: frozenset = frozenset(), base: str = "",
                          protected_ok: bool = False, expiring_evidence: bool = False, scratch_saved: dict | None = None) -> None:
     """Unlink everything below an open directory. A protected name (or `.git`, unless allowed) that appeared after the final
@@ -7005,9 +7148,9 @@ def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, a
     if approved is not None:
         names = reap_check_members(fd, rel, approved, recursive=False)
     else:
-        if stat.S_IMODE(info.st_mode) & 0o700 != 0o700:
-            os.fchmod(fd, stat.S_IMODE(info.st_mode) | 0o700)  # a read-only directory blocks unlinking its own entries
         names = os.listdir(fd)
+    if rel in tally.get("spared", ()) and REAP_MARKER_PREFIX + REAP_DISPOSABLE not in names:
+        raise ReapRefused("disposable-marker-gone:" + (rel or "."))
     if expiring_evidence:
         if any(marked_evidence_keep(n) for n in names):
             raise ReapRefused("marked-evidence-kept-record-appeared:" + (rel or "."))
@@ -7015,62 +7158,80 @@ def reap_empty_directory(fd: int, dev: int, depth: int, rel: str, tally: dict, a
         if len(markers) > 1 or any(n not in (REAP_MARKER_PREFIX + "evidence", REAP_MARKER_PREFIX + REAP_DISPOSABLE) for n in markers):
             raise ReapRefused("marked-evidence-preserving-marker-appeared:" + (rel or "."))
         for marker in markers:
-            mi = os.stat(marker, dir_fd=fd, follow_symlinks=False)
-            if not stat.S_ISREG(mi.st_mode) or mi.st_uid != os.getuid() or mi.st_nlink != 1:
+            mi = reap_marker_stat(fd, marker)
+            if mi is None or not stat.S_ISREG(mi.st_mode) or mi.st_uid != os.getuid() or mi.st_nlink != 1:
                 raise ReapRefused("marked-evidence-marker-changed")
     else:  # read from the open folder, before its first entry goes
         markers = [n for n in names if (n[:1] == "." or not n.isascii()) and reap_fold(n).startswith(REAP_MARKER_PREFIX)]
-        if len(markers) > 1 or any(not reap_marker_spares(n, os.stat(n, dir_fd=fd, follow_symlinks=False), bool(tally.get("evidence"))) for n in markers):
+        if len(markers) > 1 or any(not reap_marker_spares(n, reap_marker_stat(fd, n), bool(tally.get("evidence"))) for n in markers):
             raise ReapRefused("preserving-marker-appeared:" + (rel or "."))
-    for name in names:
-        sub = f"{rel}/{name}" if rel else name
-        if scratch_saved is not None and any(reap_protected(p) for p in Path(sub).parts):
-            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            expected = scratch_saved["entries"].get(sub)
-            current = reap_scratch_entry(entry)
-            if expected is None or (current[:3] != expected[:3] if stat.S_ISDIR(entry.st_mode) else current != expected):
-                raise ReapRefused("scratch-protected-copy-changed:" + sub)
-            if getattr(entry, "st_flags", 0) & flags:
-                raise ReapRefused("filesystem-protected-flags:" + sub)
-            if not stat.S_ISDIR(entry.st_mode):
-                reap_scratch_copy_current(fd, name, sub, expected, scratch_saved)
-        elif reap_protected(name) and protected_ok:
-            pass  # removed below like any other entry (whole clone, cloneProtectedCopies=remove)
-        elif reap_protected(name):
-            if base and os.path.join(base, sub) in templates:
+    mode = stat.S_IMODE(info.st_mode)
+    loosened = approved is None and bool(names) and mode & 0o700 != 0o700
+    if loosened:
+        for name in names if scratch_saved is None else ():  # what stops the walk by its name alone does so before the folder is touched
+            sub = f"{rel}/{name}" if rel else name
+            if reap_protected(name) and not protected_ok and not (base and os.path.join(base, sub) in templates):
+                raise ReapRefused(f"protected-leaf-appeared:{sub}")
+            if reap_is_git(name) and not allow_git and not reap_git_scoped(sub):
+                raise ReapRefused(f"nested-git-appeared:{sub}")
+        os.fchmod(fd, mode | 0o700)  # a read-only directory blocks unlinking its own entries: only now that they go
+    try:
+        for name in names:
+            sub = f"{rel}/{name}" if rel else name
+            if scratch_saved is not None and any(reap_protected(p) for p in Path(sub).parts):
                 entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1:
-                    expected = templates.get(os.path.join(base, sub)) if isinstance(templates, dict) else None
-                    if expected and reap_vendored_file(fd, name, True) != expected:
-                        raise ReapRefused(f"vendored-file-changed:{sub}")
-                    os.unlink(name, dir_fd=fd)  # a tracked template, or freshly hashed manifest entry
-                    tally["removed"] += 1
-                    continue
-            raise ReapRefused(f"protected-leaf-appeared:{sub}")
-        if reap_is_git(name) and not allow_git and not reap_git_scoped(sub):
-            raise ReapRefused(f"nested-git-appeared:{sub}")
-        entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        if approved is not None and approved["stamps"].get(sub) != reap_scratch_entry(entry):
-            raise ReapRefused("approved-member-changed:" + sub)
-        if stat.S_ISDIR(entry.st_mode):
-            if entry.st_dev != dev:
-                raise ReapRefused(f"mountpoint:{sub}")
+                expected = scratch_saved["entries"].get(sub)
+                current = reap_scratch_entry(entry)
+                if expected is None or (current[:3] != expected[:3] if stat.S_ISDIR(entry.st_mode) else current != expected):
+                    raise ReapRefused("scratch-protected-copy-changed:" + sub)
+                if getattr(entry, "st_flags", 0) & flags:
+                    raise ReapRefused("filesystem-protected-flags:" + sub)
+                if not stat.S_ISDIR(entry.st_mode):
+                    reap_scratch_copy_current(fd, name, sub, expected, scratch_saved)
+            elif reap_protected(name) and protected_ok:
+                pass  # removed below like any other entry (whole clone, cloneProtectedCopies=remove)
+            elif reap_protected(name):
+                if base and os.path.join(base, sub) in templates:
+                    entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    if stat.S_ISREG(entry.st_mode) and entry.st_nlink == 1:
+                        expected = templates.get(os.path.join(base, sub)) if isinstance(templates, dict) else None
+                        if expected and reap_vendored_file(fd, name, True) != expected:
+                            raise ReapRefused(f"vendored-file-changed:{sub}")
+                        os.unlink(name, dir_fd=fd)  # a tracked template, or freshly hashed manifest entry
+                        tally["removed"] += 1
+                        continue
+                raise ReapRefused(f"protected-leaf-appeared:{sub}")
+            if reap_is_git(name) and not allow_git and not reap_git_scoped(sub):
+                raise ReapRefused(f"nested-git-appeared:{sub}")
+            entry = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if approved is not None and approved["stamps"].get(sub) != reap_scratch_entry(entry):
+                raise ReapRefused("approved-member-changed:" + sub)
+            if stat.S_ISDIR(entry.st_mode):
+                if entry.st_dev != dev:
+                    raise ReapRefused(f"mountpoint:{sub}")
+                try:
+                    child = os.open(name, REAP_DIR_FLAGS, dir_fd=fd)
+                except OSError:
+                    raise ReapRefused(f"swapped:{sub}")
+                try:
+                    reap_expect(child, entry.st_dev, entry.st_ino, f"swapped:{sub}")
+                    reap_empty_directory(child, dev, depth + 1, sub, tally, allow_git, templates, base, protected_ok, expiring_evidence, scratch_saved)
+                finally:
+                    os.close(child)
+                again = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                if (again.st_dev, again.st_ino) != (entry.st_dev, entry.st_ino):
+                    raise ReapRefused(f"swapped:{sub}")
+                os.rmdir(name, dir_fd=fd)
+            else:
+                os.unlink(name, dir_fd=fd)  # a symlink is unlinked, never followed
+            tally["removed"] += 1
+    except BaseException:
+        if loosened:  # the folder stays: with the mode it had
             try:
-                child = os.open(name, REAP_DIR_FLAGS, dir_fd=fd)
+                os.fchmod(fd, mode)
             except OSError:
-                raise ReapRefused(f"swapped:{sub}")
-            try:
-                reap_expect(child, entry.st_dev, entry.st_ino, f"swapped:{sub}")
-                reap_empty_directory(child, dev, depth + 1, sub, tally, allow_git, templates, base, protected_ok, expiring_evidence, scratch_saved)
-            finally:
-                os.close(child)
-            again = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (again.st_dev, again.st_ino) != (entry.st_dev, entry.st_ino):
-                raise ReapRefused(f"swapped:{sub}")
-            os.rmdir(name, dir_fd=fd)
-        else:
-            os.unlink(name, dir_fd=fd)  # a symlink is unlinked, never followed
-        tally["removed"] += 1
+                pass
+        raise
 
 
 def reap_remove_tree(fence: list[tuple[str, int, int]], tally: dict, allow_git: bool = False, templates: frozenset = frozenset(), base: str = "",
@@ -7100,10 +7261,10 @@ def reap_remove_tree(fence: list[tuple[str, int, int]], tally: dict, allow_git: 
 
 def reap_remove_and_verify(fence: list, path: str, before: list[dict], result: dict, allow_git: bool, templates: frozenset = frozenset(),
                            protected_ok: bool = False, expiring_evidence: bool = False, scratch_saved: dict | None = None,
-                           *, approved: dict | None = None, evidence: bool = False) -> None:
+                           *, approved: dict | None = None, evidence: bool = False, spared: frozenset = frozenset()) -> None:
     """Remove the item and, however the removal ends (done, stopped, OSError or anything else), re-take the preserved
     identities. A difference is `preserved-state-changed`, the removal's own cause stays with it, and the sweep stops."""
-    checks, tally, cause = result["checks"], {"removed": 0}, "removal-interrupted"
+    checks, tally, cause = result["checks"], {"removed": 0, "spared": spared}, "removal-interrupted"
     if approved is not None:
         tally["approved"] = approved
     if evidence:
@@ -7778,7 +7939,7 @@ def reap_worktree_forget(common: str, gitdir: str | None, removed: str) -> str:
         busy = reap_worktree_main_busy(common)
         if busy:
             return f"worktree-entry-kept:main-busy:{busy}"
-        kept = reap_marker_keeps(entry)
+        kept = reap_marker_keeps(entry, inside=True)
         if kept:
             return f"worktree-entry-kept:retention:{kept[0]}"
         shutil.rmtree(entry)
@@ -8104,20 +8265,26 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                     if busy:
                         raise ReapRefused(f"worktree-main-busy:{busy}")
             checks.append("no-protected-leaf")
-            if item.get("class") == "agent-scratch":
-                # The last look gets the whole per-folder budget, never what an earlier proof of this visit left of it: a
-                # proof that stopped on a spent budget could not remove anything, it could only keep the folder for good.
-                item["idleSeconds"] = None
-            retention = reap_retention(item)
-            if item.get("class") == "agent-scratch":
-                proof = item.get("idleProof")
-                if isinstance(proof, dict):
-                    result["idleProof"] = proof  # the last proof, before anything is removed
-            if retention != REAP_DISPOSABLE:
-                if item.get("class") == "agent-scratch" and isinstance(item.get("idleProof"), dict) \
-                        and item["idleProof"].get("reason", "").startswith("budget"):
-                    raise ReapRefused(reap_item_idle_reason(item))  # the budget is why it stopped: say so
-                raise ReapRefused("retention-changed")
+            spared = reap_spared(item["path"])
+            def markers():
+                return reap_marker_state(item["path"], item.get("root"), item.get("link"), item.get("source"))
+            def still_disposable():
+                if item.get("class") == "agent-scratch":
+                    # The last look gets the whole per-folder budget, never what an earlier proof of this visit left of it: a
+                    # proof that stopped on a spent budget could not remove anything, it could only keep the folder for good.
+                    item["idleSeconds"] = None
+                retention = reap_retention(item)
+                if item.get("class") == "agent-scratch":
+                    proof = item.get("idleProof")
+                    if isinstance(proof, dict):
+                        result["idleProof"] = proof  # the last proof, before anything is removed
+                if retention != REAP_DISPOSABLE:
+                    if item.get("class") == "agent-scratch" and isinstance(item.get("idleProof"), dict) \
+                            and item["idleProof"].get("reason", "").startswith("budget"):
+                        raise ReapRefused(reap_item_idle_reason(item))  # the budget is why it stopped: say so
+                    raise ReapRefused("retention-changed")
+            allowed_by = markers()  # before the question, so the answer never rests on a marker this did not see
+            still_disposable()
             if reap_authority(item) != evidence:
                 raise ReapRefused("authority-changed")
             checks.append("authority-final")
@@ -8156,10 +8323,16 @@ def reap_item_strict(item: dict, mode: str = "delete", ctx: dict | None = None) 
                             raise ReapRefused("archive-stale:tree-changed-before-removal")
                         scratch_saved = {"entries": made["scratchEntries"], "hashes": made["scratchHashes"],
                                          "deadline": time.monotonic() + REAP_ARCHIVE_SECONDS}
-                    if reap_item_marker_above(item) or reap_cache_retention(item["path"]) not in \
-                            ("unmarked", REAP_DISPOSABLE, *(("evidence",) if expiring_evidence else ())):
-                        raise ReapRefused("retention-changed")  # marked, itself or above, during the last probes or the archive
-                    reap_remove_and_verify(fence, item["path"], before, result, allow_git, removal_templates, protected_ok, expiring_evidence, scratch_saved)
+                    # The probes and the archive took time. Whatever allowed the removal (a disposable marker, a report beside marked
+                    # evidence, an expired window) must allow it now, and by the very same markers.
+                    still_disposable()
+                    if reap_authority(item) != evidence:
+                        raise ReapRefused("authority-changed")
+                    if markers() != allowed_by or reap_spared_gone(item["path"], spared):
+                        raise ReapRefused("retention-changed")
+                    checks.append("retention-final")
+                    reap_remove_and_verify(fence, item["path"], before, result, allow_git, removal_templates, protected_ok, expiring_evidence, scratch_saved,
+                                           spared=spared)
                 finally:
                     if made is not None and since and not had_stamp and not result.get("removed"):
                         # Nothing was removed (the removal refused before its first byte): the clone is still the primary copy and the archive's
@@ -8866,6 +9039,7 @@ def evidence_expire_job_owned(conn, job: dict, days: int, dry_run: bool, actor: 
 
 def evidence_expire_job_rooted(conn, job: dict, days: int, dry_run: bool, out: dict, cutoff: float, clock: float, root: str,
                                info, item: dict, actor: str) -> dict:
+    allowed_by = reap_marker_state(root)
     above = reap_marker_above(root)
     if above:
         return {**out, "reason": reap_hold_label(above[0]), "retentionFrom": above[1]}
@@ -8919,7 +9093,7 @@ def evidence_expire_job_rooted(conn, job: dict, days: int, dry_run: bool, out: d
                     if reap_authority(item) != authority:
                         out["stopped"] = "authority-changed"
                         break
-                    if reap_marker_above(root):
+                    if reap_marker_state(root) != allowed_by:
                         out["stopped"] = "retention-changed"
                         break
                     if marked and not marked_evidence_job(job["id"]):
@@ -8954,10 +9128,14 @@ def evidence_expire_job_rooted(conn, job: dict, days: int, dry_run: bool, out: d
                             raise ReapRefused("manifest-short-write")
                         planned.append(entry)
                     reap_durable(manifest)  # every name and hash is on disk before any of its files goes
-                    if reap_marker_above(root):  # again: hashing the batch took time (evidence_parent reads the markers from the root down)
+                    # again: hashing the batch took time (evidence_parent reads the markers from the root down)
+                    if reap_marker_state(root) != allowed_by or (marked and not marked_evidence_job(job["id"])):
                         out["stopped"] = "retention-changed"
                         break
                     for entry in planned:
+                        if reap_marker_state(root) != allowed_by:
+                            out["stopped"] = "retention-changed"
+                            break
                         try:
                             pfd = evidence_parent(root_fd, entry["rel"], marked=marked)
                         except FileNotFoundError:
@@ -8976,6 +9154,8 @@ def evidence_expire_job_rooted(conn, job: dict, days: int, dry_run: bool, out: d
                             os.close(pfd)
                         out["expired"] += 1
                         out["expiredBytes"] += entry["bytes"]
+                    if out.get("stopped"):
+                        break
                 if out["expired"]:
                     reap_durable(root_fd)
             finally:
@@ -9569,6 +9749,7 @@ def reap_scratch_worktree(root: str, mode: str = "delete", ctx: dict | None = No
                 for kept in filter(None, map(reap_marker_keeps, paths)):
                     result["retentionFrom"] = kept[1]
                     raise ReapRefused(reap_hold_label(kept[0]))
+            allowed_by = reap_marker_state(root)
             unmarked(root)
             window = hours * 3600
             # the producers' locks, held through `git worktree remove` as for a whole clone: this worktree's own build-queue lock and every Cargo lock in it
@@ -9580,6 +9761,7 @@ def reap_scratch_worktree(root: str, mode: str = "delete", ctx: dict | None = No
             # protected names first: git must not list ignored or untracked paths in a tree that may hold one
             repos = []
             reap_protected_scan(root, allow_git=True, markers=True, repos=repos, nested_disposable=True, templates=reap_tracked_templates(root))
+            spared = reap_spared(root)
             if set(repos) != {root}:
                 raise ReapRefused("nested-git-in-worktree")
             checks.append("no-protected-leaf")
@@ -9637,6 +9819,9 @@ def reap_scratch_worktree(root: str, mode: str = "delete", ctx: dict | None = No
                 checks.append("no-process-or-handle-final")
             # outside the worktree's own git session: that session gates the worktree's metadata once more on exit, and it is about to be gone
             unmarked(root, gitdir)
+            nested = reap_marker_inside(root)  # git deletes an ignored marker with the rest of the folder
+            if nested or reap_marker_state(root) != allowed_by or reap_spared_gone(root, spared):
+                raise ReapRefused("retention-changed")
             code, out = reap_git(main, "worktree", "remove", "--", root)  # never --force: git itself refuses a dirty or locked worktree
             if code != 0:
                 raise ReapRefused(f"git-worktree-remove-refused:{code}:{' '.join(str(out).split())[:80]}")
@@ -10158,7 +10343,8 @@ def reap_audit_net(entries: list, shared: ReapReport | None = None) -> None:
             continue
         below = [e for e in entries if e is not parent and e.get("class") == "job-clone-regenerable"
                  and str(e.get("path")).startswith(parent["path"] + "/")]
-        inner = sum(e.get("bytes") or 0 for e in below)
+        sizes = {e["path"]: e.get("bytes") or 0 for e in below}
+        inner = shared.total(sizes) if shared is not None else sum(sizes.values())  # what the inner items share is in the folder's size once
         if inner:
             for entry in below if shared is not None else ():
                 shared.inside(parent["path"], entry["path"])
@@ -10314,10 +10500,14 @@ def reap_audit_revalidate(entry: dict) -> dict | None:
 
 
 def reap_cached_marker_above(entry: dict) -> tuple[str, str] | None:
-    """The marker above a cached reapable entry that keeps it now. An `evidence` marker on the owner's job cache folder keeps it unless
+    """The marker on or above a cached reapable entry that keeps it now: its own is read too, because an entry's time is stored in whole
+    seconds and a marker written within the same second does not show in it. An `evidence` marker on the owner's job cache folder keeps it unless
     one of the evidence windows, asked fresh, lets it go."""
     try:
         kept = reap_item_marker_above(entry)
+        own = reap_cache_retention(entry["path"])
+        if not kept and own not in ("unmarked", REAP_DISPOSABLE) and not (own == "evidence" and reap_marked_evidence_item(entry)):
+            kept = own, entry["path"]
         if kept or not entry.get("owner"):
             return kept
         kept = reap_item_marker_above(entry, windows=False)
