@@ -444,13 +444,14 @@ and then deleted.
 1. The state of the source is taken before the first byte is copied: names, types, sizes, link targets, modes, inodes and times of
    everything in it, the extended attributes of its top, and the markers in it and above it. An attribute change further down shows in
    the change time.
-2. After the copy, the processes are probed. A source in use stays. Then its state is compared with step 1.
+2. After the copy, the processes are probed. A source in use stays. Then its state is compared with step 1. The copy must also still be
+   what was compared with the source, and nobody may have it open.
 3. The source is renamed aside, and the other side takes its place.
 4. The processes are probed again, for the source under its new name. No path leads to it now, so when nobody has it open it cannot
    change any more. Then it is compared a last time. Any difference undoes the swap.
 5. The source is deleted file by file, each one only while it is still as in step 1. The first difference stops the removal.
 
-Any difference keeps both sides, and the error says so. A copy that was written to in the short time it was in place is kept as
+Any difference keeps both sides, and the error says so. A swap that is undone never replaces something that took the name meanwhile. A copy that was written to in the short time it was in place is kept as
 `.offload-<name>.superseded-<time>`. TrimReaper never deletes such a folder: compare it with the current one and remove it yourself.
 
 **After a kill.** The names `.offload-<name>.old`, `.returning`, `.restoring` and `.splitting` mark a swap that was not finished. The next

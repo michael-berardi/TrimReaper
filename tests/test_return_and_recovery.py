@@ -203,6 +203,29 @@ class Return(Tree):
         self.assertTrue(attributes)
         self.assertEqual([p.name for p in folder.iterdir()], ["notes.md"])
 
+    def test_undoing_a_return_overwrites_nothing(self):
+        folder, target = self.real / "J-0001", self.put(self.mirror, "J-0001/notes.md", b"OLD_DATA")
+        folder.mkdir()
+        (folder / "notes.md").symlink_to(target)
+        def act():
+            self.rewrite(offload.beside(target, "returning"))
+            target.write_bytes(b"BRAND_NEW")
+        with self.at_probe(3, act), self.assertRaisesRegex(host.HostError, "something else has its place by now, the overflow copy is kept at"):
+            offload.copy_back(folder / "notes.md", target)
+        [kept] = target.parent.glob(".offload-*.superseded-*")
+        self.assertEqual((target.read_bytes(), kept.read_bytes(), (folder / "notes.md").is_symlink()), (b"BRAND_NEW", b"NEW_DATA", True))
+
+    def test_a_split_keeps_the_link_when_an_entry_appears(self):
+        target = self.put(self.mirror, "J-0001/notes.md", b"OLD_DATA")
+        link, real = self.real / "J-0001", offload.copy_tree
+        link.symlink_to(target.parent)
+        def copy(*args, **kw):
+            real(*args, **kw)
+            (target.parent / "new.md").write_bytes(b"NEW")
+        with mock.patch.object(offload, "copy_tree", side_effect=copy), self.assertRaisesRegex(host.HostError, "changed while its files were copied"):
+            offload.split_link(link, offload.settings())
+        self.assertEqual((os.readlink(link), self.leftovers()), (str(target.parent), []))
+
     def test_a_split_keeps_the_link_when_a_file_changes(self):
         target = self.put(self.mirror, "J-0001/notes.md", b"OLD_DATA")
         link = self.real / "J-0001"
@@ -300,6 +323,56 @@ class Move(Tree):
         moved = item["path"] / "sub" / "data.txt"
         self.assertEqual((self.leftovers(), moved.read_bytes(), offload.xattrs(moved)), ([], b"OLD_DATA", attributes))
 
+    def test_a_copy_that_changed_before_the_swap_never_becomes_the_only_one(self):
+        for number, (label, change) in enumerate(self.CHANGES.items()):
+            if label == "marker above":
+                continue
+            item = self.item(f"cold{number}")
+            path, before = item["path"], self.view(item["path"])
+            def act():
+                [partial] = self.mirror.glob(".offload-*.partial")
+                change(self, partial)
+            with self.subTest(label), self.at_probe(1, act), self.assertRaisesRegex(host.HostError, "changed before the swap; nothing was moved"):
+                offload.move_one(item, False)
+            self.assertEqual((path.is_symlink(), self.view(path), self.leftovers(), item["dest"].exists()), (False, before, [], False), label)
+
+    def test_a_copy_that_someone_has_open_is_not_swapped_in(self):
+        item, real = self.item(), core.reap_process_table
+        def probe():
+            [partial] = self.mirror.glob(".offload-*.partial")
+            return {**NOBODY, "filesFolded": [("7", "tail", "4", core.reap_fold(f"{partial}/top.txt"))]}
+        with mock.patch.object(core, "reap_process_table", side_effect=probe), self.assertRaisesRegex(core.ReapRefused, "in-use:open-handle:7"):
+            offload.move_one(item, False)
+        self.assertEqual((item["path"].is_symlink(), self.leftovers()), (False, []))
+
+    def test_undoing_a_move_overwrites_nothing(self):
+        item = self.item()
+        path, dest, real = item["path"], item["dest"], os.unlink
+        def unlink(name, *args, **kw):
+            real(name, *args, **kw)
+            if str(name) == str(path) and not path.exists():
+                path.write_bytes(b"BRAND_NEW")
+        with self.at_probe(2, lambda: self.rewrite(offload.beside(path, "old") / "sub" / "data.txt")), \
+                mock.patch.object(offload.os, "unlink", side_effect=unlink), mock.patch.object(Path, "unlink", lambda p, missing_ok=False: unlink(p)), \
+                self.assertRaisesRegex(host.HostError, "something else took the place"):
+            offload.move_one(item, False)
+        [kept] = self.real.glob(".offload-*.superseded-*")
+        self.assertEqual((path.read_bytes(), (kept / "sub" / "data.txt").read_bytes(), (dest / "sub" / "data.txt").read_bytes()), (b"BRAND_NEW", b"NEW_DATA", b"OLD_DATA"))
+
+    def test_a_folder_that_was_set_aside_is_never_entered(self):
+        self.write_config({"offload": {"root": str(self.root), "minFreeGB": 0, "quietMinutes": 0, "sources": [{"path": "~/jobs", "children": True, "keepFolder": True, "minMB": 0}]}})
+        aside = self.real / ".offload-J-0001.superseded-1"
+        for name in ("repo/keep.txt", "repo/package.json", "repo/package-lock.json", "repo/node_modules/p/index.js"):
+            self.put(aside, name)
+        (aside / "gone").symlink_to(self.mirror / "J-0001" / "gone")
+        (aside / "notes.md").symlink_to(self.put(self.mirror, "J-0001/notes.md"))
+        self.age(aside, 5)
+        before = self.view(aside)
+        cfg = offload.settings()
+        self.assertEqual((offload.candidates(cfg), list(offload.links_of(cfg))), ([], []))
+        self.assertEqual((offload.prune_dangling()["pruned"], offload.offload_pass(everything=True)["moved"], self.view(aside)), ([], [], before))
+        self.assertTrue((self.mirror / "J-0001" / "notes.md").exists())
+
     def test_our_own_folders_are_never_candidates(self):
         self.put(self.real, ".offload-a.superseded-1/x")
         self.put(self.real, ".offload-a.old/x")
@@ -329,6 +402,7 @@ class Killed(Tree):
                     setattr(os, name, deadly(getattr(os, name)))
                 offload.copy_tree = deadly(offload.copy_tree)
                 offload.shutil.rmtree = deadly(offload.shutil.rmtree)
+                offload.rename_new = deadly(offload.rename_new)
                 action()
                 os._exit(0)
             except BaseException as error:
@@ -461,6 +535,39 @@ class Killed(Tree):
         offload.beside(self.real / "J-0001", "splitting").mkdir()
         self.recover()
         self.assertEqual((os.readlink(self.real / "J-0001"), self.leftovers()), (str(target), []))
+
+    def test_what_an_interrupted_split_refers_to_is_no_orphan(self):
+        self.write_config({"offload": {"root": str(self.root), "minFreeGB": 0, "sources": [{"path": "~/jobs", "children": True, "keepFolder": True}]}})
+        repo = self.put(self.mirror, "J-0001/repo/blob").parent
+        splitting = offload.beside(self.real / "J-0001", "splitting")
+        splitting.mkdir()
+        (splitting / "repo").symlink_to(repo)
+        out = offload.prune_orphans(offload.settings(), {}, False)
+        self.assertEqual((out["pruned"], [k["why"] for k in out["kept"]], repo.exists()), ([], ["swap-unfinished"], True))
+
+    def test_an_original_still_in_use_after_a_kill_takes_its_place_again(self):
+        item = self.item()
+        path, dest = item["path"], item["dest"]
+        whole, old = self.view(path), offload.beside(path, "old")
+        offload.copy_tree(path, dest)
+        os.rename(path, old)
+        opened = {**NOBODY, "filesFolded": [("7", "tail", "4", core.reap_fold(f"{old}/top.txt"))]}
+        with mock.patch.object(core, "reap_process_table", return_value=opened):
+            [found] = offload.recover_all(offload.settings(), False)
+        self.assertEqual((found["what"], path.is_symlink(), self.view(path), dest.exists()), (["the original took its place again"], False, whole, True))
+
+    def test_only_a_folder_made_writable_by_the_removal_counts_as_the_same(self):
+        part, whole = self.put(self.real, "part/sub/x").parent, self.put(self.real, "whole/sub/x").parent
+        os.utime(whole / "x", ns=(os.stat(part / "x").st_atime_ns, os.stat(part / "x").st_mtime_ns))
+        for here, there, same in ((0o555, 0o555, True), (0o755, 0o555, True), (0o555, 0o755, False)):
+            part.chmod(here), whole.chmod(there)
+            self.assertEqual(offload.not_covered(part.parent, whole.parent) is None, same, (oct(here), oct(there)))
+        part.chmod(0o755), whole.chmod(0o755)
+
+    def test_a_marker_in_an_original_that_waits_for_recovery_keeps_its_partial_copy(self):
+        mark(self.put(self.real, ".offload-app.old/blob").parent)
+        partial = self.put(self.mirror, ".offload-app.99999999.partial/blob").parent
+        self.kept(self.partials, partial, f"retention:{CUSTOMER[len('.ut-retention-'):]}")
 
     def test_the_only_copy_left_is_never_discarded(self):
         self.put(self.real, ".offload-app.restoring/blob", b"LAST")

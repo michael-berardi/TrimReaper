@@ -490,6 +490,8 @@ def candidates(cfg: dict, repair: bool = True, notes: list | None = None) -> lis
             items += [{"path": p, "owner": p.name, **common} for p in sorted(base.iterdir())]
         else:
             for folder in sorted(base.iterdir()):
+                if folder.name.startswith(".offload-"):
+                    continue  # kept because it differs, or an unfinished swap: nothing in it is moved, linked or removed
                 if repair and folder.is_symlink():
                     try:
                         split_link(folder, cfg)
@@ -539,8 +541,10 @@ def split_link(folder: Path, cfg: dict) -> None:
         return
     holding = beside(folder, "splitting")
     holding.mkdir()
+    def entries() -> list:
+        return sorted((entry.name, stat.S_IFMT(os.lstat(entry).st_mode), os.readlink(entry) if entry.is_symlink() else None) for entry in dest.iterdir())
     try:
-        copied = {}
+        copied, listed = {}, entries()
         for entry in sorted(dest.iterdir()):
             if entry.is_symlink():
                 os.symlink(os.readlink(entry), holding / entry.name)
@@ -549,7 +553,7 @@ def split_link(folder: Path, cfg: dict) -> None:
             elif entry.is_file():
                 copied[entry] = tree_state(entry)
                 copy_tree(entry, holding / entry.name)
-        if any(tree_state(entry) != before for entry, before in copied.items()):
+        if entries() != listed or any(tree_state(entry) != before for entry, before in copied.items()):
             raise host.HostError(f"{dest} changed while its files were copied; the link was left in place")
         folder.unlink()
         os.rename(holding, folder)
@@ -842,6 +846,20 @@ def in_root(cfg: dict, place) -> bool:
     return Path(cfg["root"]) in Path(os.path.normpath(place)).parents
 
 
+def rename_new(source: Path, target: Path) -> None:
+    """Rename, but never over something that took the name meanwhile: a plain rename replaces a file without a word."""
+    if sys.platform == "darwin":
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.renamex_np(os.fsencode(source), os.fsencode(target), 4) == 0:   # RENAME_EXCL
+            return
+        code = ctypes.get_errno()
+        if code not in (errno.ENOTSUP, errno.EINVAL, errno.ENOSYS):
+            raise OSError(code, os.strerror(code), str(source), None, str(target))
+    if os.path.lexists(target):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), str(target))
+    os.rename(source, target)
+
+
 def beside(path: Path, state: str) -> Path:
     """The name a folder has while it is being swapped, next to its place."""
     return path.parent / f".offload-{path.name}.{state}"
@@ -959,7 +977,11 @@ def put_back(path: Path, holding: Path, dest: Path, copied: list, skip_sockets: 
     if not path.is_symlink() or os.readlink(path) != str(dest):
         raise host.HostError(f"{path} changed during the swap and is no longer our link; the original is kept at {holding}, the copy at {dest}")
     path.unlink()
-    os.rename(holding, path)
+    try:
+        rename_new(holding, path)
+    except FileExistsError:
+        raise host.HostError(f"something else took the place of {path} during the swap; the original is kept at "
+                             f"{set_aside(holding, path, 'something else has its place')}, the copy at {dest}")
     return drop_copy(dest, dest, beside(dest, f"{os.getpid()}.partial"), copied, skip_sockets)
 
 
@@ -979,7 +1001,7 @@ def not_covered(part: Path, whole: Path) -> str | None:
         if row[1] == stat.S_IFLNK:
             same = os.readlink(two) == row[3]
         elif row[1] == stat.S_IFDIR:
-            same = info.st_mode | 0o700 == row[4] | 0o700 and xattrs(one) == xattrs(two)   # a killed removal can leave a folder writable
+            same = row[4] in (info.st_mode, info.st_mode | 0o700) and xattrs(one) == xattrs(two)   # a killed removal can leave a folder of `part` writable
         else:
             same = info.st_mode == row[4] and abs(info.st_mtime_ns - row[7]) <= COARSE_TIME_NS and xattrs(one) == xattrs(two)
         if same and row[1] == stat.S_IFREG:
@@ -1047,8 +1069,8 @@ def recover(path: Path, dest: Path) -> list[str]:
         else:
             done.append(f"the overflow copy is gone; an unfinished copy of it is kept at {set_aside(copy, path, 'the overflow copy is gone')}")
     if exists(old):
-        if not exists(path) and exists(dest) and not_covered(old, dest) is None:
-            os.symlink(dest, path)   # killed right before the link was made
+        if not exists(path) and exists(dest) and not in_use(old) and not_covered(old, dest) is None:
+            os.symlink(dest, path)   # killed right before the link was made; an original that is still in use takes its place again
         if is_ours() and exists(dest):
             done.append(finish_removal(old, dest, path))
         elif not exists(path) or is_ours():
@@ -1153,7 +1175,8 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     # The copy can take minutes: a process may have opened the folder since `refusal` checked it, whether or not our own
     # regeneration touched it. Never swap in that case.
     try:
-        core.reap_holders(str(path), str(path), table)
+        for tree in (path, partial):
+            core.reap_holders(str(tree), str(tree), table)
     except core.ReapRefused:
         remove_copy(partial)
         raise
@@ -1178,6 +1201,13 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
         raise host.HostError(f"{path} was already offloaded concurrently; nothing was moved")
     if not os.path.lexists(partial):
         raise host.HostError(f"partial copy {partial} missing before swap; nothing was moved")
+    try:   # the copy becomes the only one: it must still be what was compared with the original
+        damaged = state_changed(copied, tree_state(partial, skip_sockets=skip_sockets))
+    except OSError:
+        damaged = True
+    if damaged:
+        remove_copy(partial)
+        raise host.HostError(f"the copy {partial} changed before the swap; nothing was moved")
     if os.path.lexists(dest):
         # A home symlink can be replaced by a real folder of the same name. That folder is the only copy left in home;
         # the overflow folder is the older copy. Never delete it: set it aside under a dot name (mirrors_of skips
@@ -1445,7 +1475,7 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
     for mirror, original, owner, source in mirrors_of(cfg):
         if os.path.lexists(original):
             continue  # still linked (or restored): not an orphan
-        if swap_unfinished(original, mirror):
+        if swap_unfinished(original, mirror) or (owner is not None and swap_unfinished(owner, mirror.parent)):
             kept.append({"path": str(mirror), "why": "swap-unfinished"})
             continue
         if owner is not None and owner.exists():
@@ -1514,6 +1544,8 @@ def links_of(cfg: dict):
         if not base.is_dir():
             continue
         for path in sorted(base.iterdir()):
+            if path.name.startswith(".offload-"):
+                continue
             if path.is_symlink():
                 if os.readlink(path).startswith(root):
                     yield path.name, path, source
@@ -1620,7 +1652,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         allowed_by = None if is_link else core.reap_marker_state(str(partial))
         def marked() -> str | None:
             why = marker_above(partial, *originals) if is_link else marker_kept(partial, *originals)
-            for original in map(os.path.realpath, originals):  # a moved folder is read where its link leads
+            for original in map(os.path.realpath, [*originals, *(beside(original, "old") for original in originals)]):  # a moved folder is read where its link leads
                 if why or not os.path.isdir(original):
                     continue
                 own = core.reap_cache_retention(original)
@@ -1805,7 +1837,7 @@ def copy_back(target: Path, dest: Path) -> dict:
     try:
         os.rename(dest, aside)
         os.unlink(target)
-        os.rename(partial, target)
+        rename_new(partial, target)
     except OSError:
         recover(target, dest)
         raise
@@ -1819,8 +1851,12 @@ def copy_back(target: Path, dest: Path) -> dict:
         undone = beside(target, f"superseded-{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}")
         os.rename(target, undone)
         os.symlink(dest, target)
-        os.rename(aside, dest)
-        raise host.HostError(f"{dest} changed during the swap; the link was put back ({why}){drop_copy(undone, target, partial, copied)}")
+        try:
+            rename_new(aside, dest)
+            other = ""
+        except FileExistsError:
+            other = f"; something else has its place by now, the overflow copy is kept at {set_aside(aside, dest, 'something else has its place')}"
+        raise host.HostError(f"{dest} changed during the swap; the link was put back ({why}){other}{drop_copy(undone, target, partial, copied)}")
     remove_original(aside, before, dest)
     core.reap_receipt({"kind": "offload-restore-done", "path": str(target), "from": str(dest)})
     return {"restored": str(target)}

@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.31.3 (2026-12-21)
+## 0.31.3 (2026-12-22)
 
 - **A retention marker on a folder now keeps everything below it.** A `release-runtime-rollback`, `customer` or `evidence` marker on a job clone's top folder did not protect the clone's own `target` and `node_modules`: a dry run said `would-delete` and a real run removed them. Every parent folder of an item, up to and including home, is now read when the item is listed, in a dry run and again right before the removal. A parent that cannot be listed, or whose marker cannot be judged, keeps the item too. The refusal is `retention-preserved:<class>` and `retentionFrom` names the marked folder.
   - The same check now also guards linked worktrees and their repository entries, scratch worktrees, loose temp files, evidence-file expiry, superseded archives and stale archive staging folders, tool caches (the tool is not run), the originals of `compressLogsMode: "gzip"`, and orphans, partial copies and dangling links of `offload`.
@@ -24,7 +24,9 @@
   - Links to single files, made by an earlier version, come back under the same rule, with their extended attributes. A folder link from an earlier version is not split while its files change. A dry run no longer does either.
   - `offload` asks once more who has the original open after it was moved aside, and only then compares it for the last time. Each file is looked at again right before it is deleted; the first difference stops the removal, and what is left is kept as `.offload-<name>.superseded-<time>`.
   - **A run that is killed half-way is recovered.** Between two steps of a move or return, a folder could be left under a dot name, and the next pass could take the only visible copy for an orphan and delete it. The next `offload run`, or `offload restore <path>`, now finishes or undoes the swap (`recovered` in the result). When the two sides differ, both are kept. The pruners leave such a folder alone (`swap-unfinished`).
-  - `offload` no longer moves its own `.offload-*` folders, and it removes unfinished copies that hold a read-only folder.
+  - The copy is checked like the original: when it changed or someone has it open before the swap, nothing is moved.
+  - `offload` no longer moves its own `.offload-*` folders, and it removes unfinished copies that hold a read-only folder. With `keepFolder`, a folder that was set aside is not entered either: `node_modules` in it was removed, and its subfolders were moved.
+  - Undoing a move or a return never replaces something that took the name in the meantime: that stays, and the other side is kept under a `.offload-` name.
   - A job folder with a socket in it keeps its extended attributes when it is moved (macOS).
 - **A read-only folder that stays keeps its permissions.** The removal made a folder writable before it looked for a marker, a protected name or a repository in it. It now looks first, and puts the old mode back when it stops part-way or when the emptied folder itself cannot be removed.
 - A path that is not valid UTF-8 no longer ends a pass with `UnicodeEncodeError`.
