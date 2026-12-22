@@ -265,7 +265,7 @@ class TickBounds(Home):
                         [(e["state"], e["blocking"], e["bytes"], e.get("sizeReason")) for e in out["agentScratch"]])
         fresh = [j for j in out["jobs"] if not j.get("cached")]
         self.assertGreaterEqual(len(fresh), 1, out["jobs"])                     # scratch ran first and did not starve the job audits
-        self.assertGreater(offered["jobs"], 10 * 0.4 * 0.5, offered)
+        self.assertGreaterEqual(offered["jobs"], 10 * 0.4, offered)             # the jobs got their share, not only what the ceiling leaves
         self.assertTrue(all(j["bytes"] for j in fresh))
 
     def test_the_tick_budget_is_capped_at_the_absolute_maximum_whatever_the_policy_says(self):
