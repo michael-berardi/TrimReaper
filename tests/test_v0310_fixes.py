@@ -21,7 +21,7 @@ class AuditRefinementTests(Home):
         self.put(big, "data.bin", b"x" * 8192)
         calls = {}
 
-        def fake_bounded_size(path: str, deadline: float, entry_limit: int = audit.PER_ROOT_ENTRY_LIMIT) -> dict:
+        def fake_bounded_size(path: str, deadline: float, entry_limit: int = audit.PER_ROOT_ENTRY_LIMIT, shared=None) -> dict:
             calls[path] = calls.get(path, 0) + 1
             if path == str(big) and calls[path] == 1:
                 return {"bytes": 1024, "complete": False, "reason": "time-budget", "entries": 10, "opaque": [], "prunedProtected": 0}

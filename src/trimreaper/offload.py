@@ -54,7 +54,7 @@ DAY = 86400
 WALK_ENTRIES = 400_000
 WALK_SECONDS = 20
 MODEL_WEIGHT_EXTS = (".gguf", ".safetensors")
-PARTIAL_RE = re.compile(r"^\.offload-.+?(?:\.(\d+))?\.partial$")
+PARTIAL_RE = re.compile(r"^\.offload-(?P<name>.+?)(?:\.(?P<pid>\d+))?\.partial$")
 PARTIAL_QUIET_SECONDS = 3600
 PARTIAL_SCAN_DEPTH = 4
 JOB_NAME = re.compile(r"[Jj]-?(\d{4,5})")
@@ -850,6 +850,7 @@ def regen_first(items: list, statuses: dict, dry_run: bool, now: float, only: st
     leaves never entered, git ignoring it, no process holding it, quiet), and only what remains is moved. A folder of a live or unknown job
     is not touched. A dry run lists what would go."""
     out = {"deleted": [], "deletedBytes": 0, "kept": [], "errors": [], "touched": set()}
+    shared, sizes = core.ReapReport(eager=not dry_run), {}
     table, run_id = None, uuid.uuid4().hex[:12]
     for item in items:
         path = item["path"]
@@ -881,11 +882,11 @@ def regen_first(items: list, statuses: dict, dry_run: bool, now: float, only: st
                 clean.clean_stale_tree(target, window, fresh=True)
             try:
                 gates(False)
-                size = core.reap_metadata_size(target, 60)
+                size = core.reap_metadata_size(target, 60, clones=core.ReapClones(shared, target))
                 entry["bytes"] = size["bytes"] or 0
                 if dry_run:
                     out["deleted"].append({"path": target, "bytes": entry["bytes"], "kind": kind, "deleted": False})
-                    out["deletedBytes"] += entry["bytes"]
+                    sizes[target] = entry["bytes"]
                     continue
                 with core.reap_cleanup_owner("clean"):
                     clean.clean_remove_folder(entry, run_id, entry["root"], False, lambda: gates(True))
@@ -894,9 +895,10 @@ def regen_first(items: list, statuses: dict, dry_run: bool, now: float, only: st
                     continue
                 out["touched"].add(path)
                 out["deleted"].append({"path": target, "bytes": entry["bytes"], "kind": kind, "deleted": True})
-                out["deletedBytes"] += entry["bytes"]
+                sizes[target] = entry["bytes"]
             except (core.ReapRefused, OSError, host.HostError) as refused:
                 out["kept"].append({"path": target, "why": str(refused) if not isinstance(refused, OSError) else clean.clean_os_refusal(refused)})
+    out["deletedBytes"] = shared.total(sizes)
     return out
 
 
@@ -1017,8 +1019,8 @@ def mirrors_of(cfg: dict):
 
 
 def kept_by_marker(path: Path) -> str | None:
-    """The first preserving retention marker (`.ut-retention-*` other than disposable) in a tree, `walk-incomplete` when the
-    bounded walk could not see all of it, else None. Names only; nothing is opened."""
+    """The first preserving retention marker in a tree, `walk-incomplete` when the bounded walk could not see all of it, else None. Every
+    `.ut-retention-*` name preserves except a `disposable` marker that is a plain file of this user with one link. Nothing is opened."""
     start, entries, stack = time.time(), 0, [str(path)]
     while stack:
         current = stack.pop()
@@ -1026,7 +1028,8 @@ def kept_by_marker(path: Path) -> str | None:
             with os.scandir(current) as it:
                 for entry in it:
                     entries += 1
-                    if core.reap_fold(entry.name).startswith(core.REAP_MARKER_PREFIX) and entry.name != core.REAP_MARKER_PREFIX + "disposable":
+                    if core.reap_fold(entry.name).startswith(core.REAP_MARKER_PREFIX) \
+                            and not core.reap_marker_spares(entry.name, entry.stat(follow_symlinks=False)):
                         return entry.name
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
@@ -1046,6 +1049,12 @@ def marker_above(*paths) -> str | None:
     return None
 
 
+def marker_kept(tree: Path, *also) -> str | None:
+    """Why a tree on the overflow volume stays: a marker anywhere in it, above it, or above `also` (its place in home)."""
+    marker = kept_by_marker(tree)
+    return f"retention:{marker}" if marker else marker_above(tree, *also)
+
+
 def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
     """Moved folders whose home owner is gone (the reaper expired the scratch or job folder that held the link) are orphans: no
     path in home reaches them and no rule would ever look at them again, so the overflow volume only grew. Such a folder goes
@@ -1063,13 +1072,9 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
         if job and statuses.get(job) in LIVE:
             kept.append({"path": str(mirror), "why": f"job-live:{job}"})
             continue
-        marker = kept_by_marker(mirror)
-        if marker:
-            kept.append({"path": str(mirror), "why": f"retention:{marker}"})
-            continue
-        above = marker_above(mirror, original)
-        if above:
-            kept.append({"path": str(mirror), "why": above})
+        marked = marker_kept(mirror, original)
+        if marked:
+            kept.append({"path": str(mirror), "why": marked})
             continue
         stats = tree_stats(mirror)
         try:
@@ -1082,12 +1087,13 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
             pruned.append({"path": str(mirror), "from": str(original), "bytes": stats["bytes"], "pruned": False})
             continue
         holding = mirror.parent / f".offload-{mirror.name}.pruning"
-        above = marker_above(mirror, original)  # again: the scan and the process probe took time
-        if above:
-            kept.append({"path": str(mirror), "why": above})
-            continue
         try:
             core.reap_receipt({"kind": "offload-prune-plan", "path": str(mirror), "from": str(original), "bytes": stats["bytes"]})
+            marked = marker_kept(mirror, original)  # again: the scan and the process probe took time
+            if marked:
+                kept.append({"path": str(mirror), "why": marked})
+                core.reap_receipt({"kind": "offload-prune-kept", "path": str(mirror), "why": marked})
+                continue
             os.rename(mirror, holding)
             shutil.rmtree(holding)
             core.reap_receipt({"kind": "offload-prune-done", "path": str(mirror), "from": str(original), "bytes": stats["bytes"]})
@@ -1196,7 +1202,8 @@ def partials_of(cfg: dict) -> list[Path]:
 def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, quiet_seconds: float = PARTIAL_QUIET_SECONDS) -> dict:
     """Remove stale `.offload-*.partial` staging folders/symlinks under `offload.root/home` left behind by interrupted
     copies. Keeps any partial whose embedded PID is still alive, any recent non-PID partial, any partial held open by a
-    process, and any partial containing a protected leaf (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`)."""
+    process, any partial containing a protected leaf (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`), and any partial with a preserving
+    retention marker in it, above it or above the home path it was being copied from."""
     now = time.time() if now is None else now
     pruned, kept, errors, freed = [], [], [], 0
     table = None
@@ -1204,7 +1211,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         match = PARTIAL_RE.match(partial.name)
         if not match:
             continue
-        pid_str = match.group(1)
+        pid_str = match.group("pid")
         if pid_str is not None and _pid_alive(int(pid_str)):
             kept.append({"path": str(partial), "why": f"live-pid:{pid_str}"})
             continue
@@ -1219,6 +1226,9 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         is_dir = stat.S_ISDIR(info.st_mode)
         if not is_link and not is_dir:
             continue
+        original = host.reap_home() / partial.relative_to(cfg["root"] / "home").with_name(match.group("name"))
+        def marked() -> str | None:
+            return marker_above(partial, original) if is_link else marker_kept(partial, original)
         size = 0
         if is_dir:
             stats = tree_stats(partial)
@@ -1243,15 +1253,20 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         elif pid_str is None and now - changed_entry(info) < quiet_seconds:
             kept.append({"path": str(partial), "why": "recent-partial"})
             continue
-        above = marker_above(partial)
-        if above:
-            kept.append({"path": str(partial), "why": above})
+        why = marked()
+        if why:
+            kept.append({"path": str(partial), "why": why})
             continue
         if dry_run:
             pruned.append({"path": str(partial), "bytes": size, "pruned": False})
             continue
         try:
             core.reap_receipt({"kind": "offload-partial-prune-plan", "path": str(partial), "bytes": size})
+            why = marked()  # again, right before the first byte
+            if why:
+                kept.append({"path": str(partial), "why": why})
+                core.reap_receipt({"kind": "offload-partial-prune-kept", "path": str(partial), "why": why})
+                continue
             if is_link:
                 os.unlink(partial)
             else:
@@ -1313,7 +1328,7 @@ def prune_dangling(dry_run: bool = False) -> dict:
         except core.ReapRefused as refused:
             kept.append({"path": str(link), "to": target, "why": str(refused)})
             continue
-        above = marker_above(link)
+        above = marker_above(link, norm)
         if above:
             kept.append({"path": str(link), "to": target, "why": above})
             continue

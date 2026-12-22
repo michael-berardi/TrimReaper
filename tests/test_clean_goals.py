@@ -43,7 +43,7 @@ class Goals(unittest.TestCase):
             patch.start()
             self.addCleanup(patch.stop)
 
-    def size(self, path, seconds, templates=frozenset()):
+    def size(self, path, seconds, templates=frozenset(), clones=None):
         entry = next(e for e in self.entries if path in e["paths"])
         return {"bytes": entry["fixtureSize"], "complete": True, "reason": None}
 
@@ -147,7 +147,7 @@ class Goals(unittest.TestCase):
 
     def test_size_error_skips_one_candidate_and_continues(self):
         ordinary_size = self.size
-        def transient_size(path, seconds, templates=frozenset()):
+        def transient_size(path, seconds, templates=frozenset(), clones=None):
             if path.endswith("large"):
                 raise PermissionError(errno.EACCES, "synthetic unreadability")
             return ordinary_size(path, seconds)

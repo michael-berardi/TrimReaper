@@ -34,7 +34,7 @@ def _tilde(path: str, home: str) -> str:
     return path
 
 
-def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_LIMIT) -> dict:
+def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_LIMIT, shared: core.ReapReport | None = None) -> dict:
     """Allocated-blocks size walk (st_blocks * 512) that never follows links, never crosses devices, and never enters
     or stats protected leaves (`.wrangler`, `.vercel`, `.env*`, `.dev.vars*`). Records EPERM / opaque dirs explicitly."""
     out = {
@@ -64,7 +64,7 @@ def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_
         return out
     device = root.st_dev
     seen_inodes: set[tuple[int, int]] = set()
-    clones = core.ReapClones()
+    clones = core.ReapClones(shared, path)
     stack: list[tuple[str, int]] = [(path, 0)]
     while stack:
         if time.monotonic() >= deadline:
@@ -106,7 +106,7 @@ def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_
                     key = (info.st_dev, info.st_ino)
                     if key not in seen_inodes:
                         seen_inodes.add(key)
-                        if info.st_blocks and not (stat.S_ISREG(info.st_mode) and clones.counted(info.st_size, info.st_ino, folder, entry.name)):
+                        if info.st_blocks and not (stat.S_ISREG(info.st_mode) and clones.counted(info.st_size, info.st_ino, folder, entry.name, info.st_blocks * 512, device)):
                             out["bytes"] += info.st_blocks * 512
                     if stat.S_ISDIR(info.st_mode):
                         stack.append((entry.path, depth + 1))
@@ -377,10 +377,12 @@ def run_audit(min_mb: int = DEFAULT_MIN_MB, budget_seconds: int = DEFAULT_BUDGET
     targets = _candidate_targets(home)
     pass1_slice = max(1.5, min(6.0, (budget * 0.55) / max(1, len(targets) / 8)))
 
+    shared = core.ReapReport()  # the folders' own sizes stay whole; their total counts what they share once
+
     def measure(item: tuple[str, str], slice_s: float, limit: int) -> dict:
         path, group = item
         root_deadline = min(deadline, time.monotonic() + slice_s)
-        res = _bounded_size(path, root_deadline, entry_limit=limit)
+        res = _bounded_size(path, root_deadline, entry_limit=limit, shared=shared)
         return {"path": path, "group": group, **res}
 
     measured = []
@@ -404,7 +406,7 @@ def run_audit(min_mb: int = DEFAULT_MIN_MB, budget_seconds: int = DEFAULT_BUDGET
             if row["complete"] or row["bytes"] >= measured[idx]["bytes"]:
                 measured[idx] = row
 
-    total_measured = sum(r["bytes"] for r in measured)
+    total_measured = shared.total({r["path"]: r["bytes"] for r in measured})
     incomplete_roots = [
         {"path": _tilde(r["path"], home), "reason": r["reason"], "bytesLowerBound": r["bytes"]}
         for r in measured if not r["complete"]

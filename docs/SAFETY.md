@@ -17,11 +17,14 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
    folder, or is derived in a few named cases: build output in a finished job's clone, a tool cache (valid
    `CACHEDIR.TAG`), an expired clone or scratch folder. A separate `markedEvidenceExpiryDays` (5) rule also derives disposable for marked job-cache children strictly after terminal completion plus that window, only with a surviving regular, owned, non-empty `report.md`. Reports, summary/outcome, handoffs, receipts, customer, release/runtime/rollback and protected-archive material stay. A name is a class: a record in any position, a camelCase name, a retained class (customer, release, runtime, rollback, credential, secret, signing, entitlement, keychain, provisioning, certificate, token, key, cloud or OAuth material) and a key, certificate or profile extension are all retained, and a folder holding such a name anywhere below it is kept whole, because a job cache subdirectory is removed as a unit. An evidence marker on the job root may expire its bulky children but the root and marker stay. Other preserving markers still win.
    A preserving marker keeps the whole folder: every parent of an item, up to and including your home (the volume's root for a
-   path outside home), is read when the item is listed, in a dry run, and again right before the first byte goes. A `disposable`
+   path outside home, never beyond its mount point), is read when the item is listed, in a dry run, and again, with the item's own
+   marker, right before the first byte goes. A marker that appears inside the folder during the removal stops it there. A `disposable`
    marker, a cache tag or an expired window further down never outranks it. A parent that cannot be listed, several markers in one
    folder, an unknown label or a marker that is not a plain file of yours count as a preserving marker. The result names the
-   folder in `retentionFrom`. The same check guards linked worktrees and their repository entries, loose temp files, evidence
-   files, superseded archives, tool caches (the tool is not run), `gzip` originals and orphans on the overflow volume. Moving a
+   folder in `retentionFrom`. The same check guards linked worktrees and their repository entries (a marked main repository keeps the
+   worktree, its entry and the pin of a thin archive), loose temp files, evidence files, superseded archives and unfinished archive
+   staging folders, `gzip` originals, and the orphans, partial copies and dangling links of `offload`, which are kept by a marker on either
+   side: the overflow volume or the path in home. A marked tool cache or a marked home folder means the tool is not run. Moving a
    folder to the overflow volume is not a removal: its verified copy stays readable at the same path.
 3. **Boundary.** The path is canonical, inside a configured root, named for the job that owns it, and below no protected
    name. The root is never your home, a system folder, or anything that encloses one.
@@ -53,7 +56,8 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
    Git directory and any `commondir` pointer and directory must belong to the running uid; otherwise the gate refuses
    with `git-error:unsafe-metadata:foreign-owner`, even though explicit `--git-dir` bypasses Git's own ownership check.
 9. **Size.** Bounded metadata walk; an incomplete size refuses (and the next pass gets twice the budget). Hard links count once,
-   and so do pure APFS clones inside the item (same clone id, asked only for files over 4 KiB of an already seen size).
+   and so do pure APFS clones inside the item (same clone id, asked only for files over 4 KiB of an already seen size). Each item
+   shows its own full size; a total over several items counts what they share once, so it can be below the sum of its items.
 10. **Plan receipt.** A complete JSON line is appended and flushed to disk (`F_FULLFSYNC` on macOS) before anything goes.
     If it cannot be written, nothing is removed.
 11. **No process.** `lsof` and `ps` are probed fresh: an open file, a working directory or a command line inside the
@@ -111,7 +115,8 @@ not an error; only a removal that started and did not finish, or changed protect
 `trimreaper status --items` removes nothing and takes no lock it would have to create. When a sizing pass runs out of budget,
 the jobs it did not reach are shown from an earlier pass, marked `cached`. That view is a hint, never an authority: every path
 in it is proved again, metadata only, before it can count as reapable. A path that is gone counts for nothing; a path that
-cannot be read, that was replaced or that is a link now is kept, is never reported as reapable and is never sized again. The
+cannot be read, that was replaced, that is a link now or that a retention marker on it or above it keeps by now, is kept, is never
+reported as reapable and is never sized again. The
 revalidation reads no content, enters no folder and spends no sizing budget. No removal gate changes: the audit never
 authorizes a removal, and every removal is proved again, freshly, by the reaper itself.
 

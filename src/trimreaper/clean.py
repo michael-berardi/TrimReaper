@@ -817,7 +817,7 @@ def clean_entry_gates(entry: dict) -> None:
         raise ReapRefused("folder-present")
     if "locked" in entry["git"] or not gitdir or os.path.lexists(os.path.join(gitdir, "locked")):
         raise ReapRefused("worktree-locked" if gitdir else "worktree-entry-unknown")
-    clean_marker_above(gitdir)  # the entry lives in the repository: a marked repository keeps it
+    clean_marker_gate(gitdir)  # the entry lives in the repository: a marked repository keeps it
     if not os.path.isdir(os.path.dirname(entry["path"])):
         raise ReapRefused("folder-missing:parent-absent-maybe-unmounted")
     age = (now() - os.lstat(os.path.join(gitdir, "gitdir")).st_mtime) / 86400
@@ -3339,13 +3339,19 @@ def clean_overflow_entries(errors: list, settings: dict, add) -> None:
 
 
 def clean_overflow_unlink(entry: dict) -> None:
-    """The overflow folder is gone: its link in home dangles. Only a link that still names exactly the removed folder is removed."""
+    """The overflow folder is gone: its link in home dangles. Only a link that still names exactly the removed folder is removed, and
+    only while no retention marker in home keeps it."""
     overflow, home = reap_overflow_home(), reap_canon(reap_home())
     if not overflow:
         return
     link = os.path.join(home, os.path.relpath(entry["path"], overflow))
     try:   # a keepFolder job: the real folder in home holds one link per moved child, all into the folder that was just removed
-        if os.path.isdir(link) and not os.path.islink(link):
+        real = os.path.isdir(link) and not os.path.islink(link)
+        kept = reap_marker_keeps(link) if real else reap_marker_above(link)
+        if kept:
+            entry["linkKept"] = "retention:" + kept[0]
+            return
+        if real:
             for name in os.listdir(link):
                 inner = os.path.join(link, name)
                 if not os.path.islink(inner):
@@ -3366,19 +3372,23 @@ def clean_overflow_unlink(entry: dict) -> None:
         pass
 
 
-def clean_by_rule(entries: list[dict], names=()) -> dict:
+def clean_total(entries, shared: ReapReport | None = None) -> int:
+    """The bytes of these entries together; data they share by clones or hard links counts once."""
+    return (shared or ReapReport()).total({clean_entry_key(e): e.get("bytes") or 0 for e in entries})
+
+
+def clean_by_rule(entries: list[dict], names=(), shared: ReapReport | None = None) -> dict:
     """Per rule: what it would reclaim (candidates and their bytes) and what it keeps. Every rule in `names` is listed, with zeros
     when it found nothing."""
+    groups: dict = {}
     out: dict = {name: {"candidates": 0, "candidateBytes": 0, "kept": 0, "keptBytes": 0} for name in names
                  if name not in (CLEAN_DEDUPE_NAME, CLEAN_COMPRESS_NAME, "finished-jobs")}
     for entry in entries:
         rule = out.setdefault(entry["name"], {"candidates": 0, "candidateBytes": 0, "kept": 0, "keptBytes": 0})
-        if "keep" in entry:
-            rule["kept"] += 1
-            rule["keptBytes"] += entry.get("bytes") or 0
-        else:
-            rule["candidates"] += 1
-            rule["candidateBytes"] += entry.get("bytes") or 0
+        rule["kept" if "keep" in entry else "candidates"] += 1
+        groups.setdefault((entry["name"], "keptBytes" if "keep" in entry else "candidateBytes"), []).append(entry)
+    for (name, field), found in groups.items():
+        out[name][field] = clean_total(found, shared)
     return dict(sorted(out.items(), key=lambda item: (-item[1]["candidateBytes"], item[0])))
 
 
@@ -3389,13 +3399,13 @@ def clean_tool_prune_key(name: str) -> str:
 
 
 def clean_measure_paths(paths: list[str]) -> tuple[int, bool]:
-    """Allocated bytes across existing cache paths; a path removed by the cleaner counts as 0."""
-    total, complete = 0, True
+    """Allocated bytes across existing cache paths, clones they share counted once; a path removed by the cleaner counts as 0."""
+    total, complete, clones = 0, True, ReapClones()
     for path in paths:
         if not os.path.exists(path):
             continue
         try:
-            size = reap_metadata_size(path, CLEAN_SIZE_SECONDS)
+            size = reap_metadata_size(path, CLEAN_SIZE_SECONDS, clones=clones)
         except FileNotFoundError:
             continue
         except OSError:
@@ -3827,18 +3837,19 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
     return entries
 
 
-def clean_size_all(entries: list[dict]) -> None:
-    jobs = [(entry, path) for entry in entries for path in entry["paths"]]
+def clean_size_all(entries: list[dict], shared: ReapReport | None = None) -> None:
+    """Size every entry; what its own paths share counts once in it, and `shared` learns what the entries share with each other."""
+    jobs = [(entry, path, clones) for entry in entries for clones in (ReapClones(shared, clean_entry_key(entry)) if shared else ReapClones(),) for path in entry["paths"]]
     def size_one(job):
         try:
-            return reap_metadata_size(job[1], CLEAN_SIZE_SECONDS, templates=job[0].get("templates") or frozenset())
+            return reap_metadata_size(job[1], CLEAN_SIZE_SECONDS, templates=job[0].get("templates") or frozenset(), clones=job[2])
         except OSError as error:
             return {"bytes": None, "complete": False, "reason": clean_os_refusal(error)}
     with ThreadPoolExecutor(max_workers=16) as pool:
         sized = list(pool.map(size_one, jobs))
     for entry in entries:
         entry["bytes"], entry["sizeComplete"] = 0, True
-    for (entry, _), size in zip(jobs, sized):
+    for (entry, _, _), size in zip(jobs, sized):
         entry["bytes"] += size["bytes"] or 0
         entry["sizeComplete"] = entry["sizeComplete"] and size["complete"]
         if not size["complete"]:
@@ -3856,8 +3867,9 @@ def clean_receipt(phase: str, entry: dict, run_id: str, **extra) -> None:
 
 
 def clean_tool_marked(entry: dict) -> str | None:
-    """Why a tool may not prune its cache: a marker on the cache folder or any folder above it."""
-    for path in dict.fromkeys([*(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]):
+    """Why a tool may not prune its cache: a marker on the cache folder or any folder above it, or on the home folder, which also
+    speaks for a tool whose cache has no path of its own here (Docker, simulators)."""
+    for path in dict.fromkeys([clean_home(), *(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]):
         try:
             clean_marker_gate(reap_canon(path))
         except ReapRefused as refusal:
@@ -3875,14 +3887,14 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
         if reason:
             entry["keep"] = reason
             return
-    held = clean_tool_marked(entry)
+    paths = list(entry.get("paths") or entry.get("sizePaths") or [])
+    before_size = clean_measure_paths(paths) if paths else None
+    before = clean_free()
+    held = clean_tool_marked(entry)  # after the measuring, which can take a while: the tool removes from here on
     if held:
         entry["keep"] = held
         return
     clean_receipt("plan", entry, run_id)
-    paths = list(entry.get("paths") or entry.get("sizePaths") or [])
-    before_size = clean_measure_paths(paths) if paths else None
-    before = clean_free()
     try:
         done = subprocess.run(entry.get("argv") or entry["spec"]["argv"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                               timeout=CLEAN_TOOL_SECONDS, env={**os.environ, **CLEAN_TOOL_ENV}, cwd=clean_home())
@@ -3964,7 +3976,8 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
         clean_receipt("result", entry, run_id, outcome="refused", reason=reason)
         raise ReapRefused(reason)
     reap_remove_and_verify(fence, path, before, result, allow_git, templates=entry.get("templates") or frozenset(),
-                           **({"approved": approved} if approved is not None else {}))
+                           **({"approved": approved} if approved is not None else {}),
+                           **({"evidence": True} if entry["name"] == "overflow-retention" and not entry.get("regen") else {}))
     if result["outcome"] == "deleted" and entry["kind"] == "worktree":
         result["checks"].append(reap_worktree_forget(os.path.join(entry["repo"], ".git"), entry["gitdir"], path))
     elif result["outcome"] == "deleted" and entry.get("linkedWorktrees"):
@@ -4011,6 +4024,7 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
         opened = os.fstat(root_fd)
         if (opened.st_dev, opened.st_ino) != (expected_root.st_dev, expected_root.st_ino):
             raise ReapRefused("root-changed")
+        clean_marker_gate(root)  # again: the process probe took time
         for name, dev, ino, size, mtime_ns, ctime_ns, blk in files:
             if not name or "/" in name or name in (".", "..") or CLEAN_TEMP_SYSTEM.match(name) or reap_protected(name):
                 skipped_count += 1
@@ -4377,7 +4391,7 @@ def clean_numeric(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> dict:
+def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, shared: ReapReport | None = None) -> dict:
     """One rung's pass over finished jobs' folders, through the job reaper's own guarded removal (`reap_sweep`: every gate, lock, handle
     probe, archive and receipt of a tick) but without the tick's two-jobs-per-run cap, and with the rung's shorter windows: a job
     counts once it finished `hours` ago; unmarked folders age out after that long (`evidenceExpiryDays`); with `clones`, whole clones
@@ -4387,13 +4401,18 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
     spec = rung["job"]
     days = max(1, -(-int(spec["hours"]) // 24))
     windows = {"evidenceExpiryDays": days, **({"cloneExpiryDays": days} if spec["clones"] else {})}
-    out = {"jobs": 0, "items": 0, "removedBytes": 0, "candidateBytes": 0, "candidatePaths": {},
+    out = {"jobs": 0, "items": 0, "removedBytes": 0, "candidateBytes": 0, "candidatePaths": {}, "removedPaths": {},
            "kept": {}, "errors": [], "incomplete": None, "stopped": None}
+    shared, kept_paths = shared or ReapReport(eager=not dry_run), {}
     started = time.monotonic()
-    def kept(reason: str, items: int, size: int) -> None:
-        found = out["kept"].setdefault(reason.split(":")[0].split(";")[0], {"items": 0, "bytes": 0})
+    def kept(reason: str, items: int, size: int, path: str | None = None) -> None:
+        head = reason.split(":")[0].split(";")[0]
+        found = out["kept"].setdefault(head, {"items": 0, "bytes": 0})
         found["items"] += items
-        found["bytes"] += size
+        if path is None:
+            found["bytes"] += size
+        else:
+            kept_paths.setdefault(head, {})[path] = size
     def keep(item: dict) -> bool:
         if spec["filter"] == "all":
             return True
@@ -4407,7 +4426,7 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
     except (HostError, OSError, ValueError, sqlite3.Error, ReapRefused) as error:
         out["incomplete"] = "job-sweep-unavailable:" + reap_named(error)
         return out
-    ctx = {"run": run_id, **({"table": table, "git": {}, "sizeBudget": 20} if dry_run else {})}  # a removal sizes with the engine's own budget
+    ctx = {"run": run_id, "clones": shared, **({"table": table, "git": {}, "sizeBudget": 20} if dry_run else {})}  # a removal sizes with the engine's own budget
     with db() as conn:
         jobs = rows(conn, "SELECT * FROM jobs WHERE status IN ('done','failed','cancelled','interrupted') ORDER BY finished_at")
         # One snapshot of what unfinished jobs claim, for this rung's whole sweep: each job's blocker check re-scanned every
@@ -4493,15 +4512,15 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
                         clean_memo_put(key, result["reason"])
                     size = result["bytes"] or 0
                     if result["outcome"] == "deleted":
-                        out["removedBytes"] += size
+                        out["removedPaths"][result["path"]] = size
                     elif result["outcome"] == "would-delete":
                         if result.get("ownership") != "job-cache-dir-offloaded":
                             out["candidatePaths"][result["path"]] = size
                     else:
-                        kept(result["reason"] or result["outcome"], 1, size)
+                        kept(result["reason"] or result["outcome"], 1, size, result["path"])
                 if not dry_run and any(r["outcome"] == "deleted" for r in results):
                     log_event(conn, "job.reaped_under_pressure", job["id"], "clean", {
-                        "reclaimedBytes": sum(r["bytes"] or 0 for r in results if r["outcome"] == "deleted"), "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
+                        "reclaimedBytes": shared.total({r["path"]: r["bytes"] for r in results if r["outcome"] == "deleted"}), "deleted": sum(1 for r in results if r["outcome"] == "deleted"),
                         "dfDeltaBytes": (after - before) if None not in (before, after) else None, "run": run_id, "rung": rung["name"]})
                 if stopped:
                     out["stopped"] = stopped
@@ -4511,17 +4530,20 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None) -> di
         finally:
             if lock is not None:
                 os.close(lock)
+    out["removedBytes"] = shared.total(out["removedPaths"])
+    for head, sizes in kept_paths.items():
+        out["kept"][head]["bytes"] += shared.total(sizes)
     if dry_run:
-        out["candidateBytes"] = clean_preview_bytes([], out["candidatePaths"])
+        out["candidateBytes"] = clean_preview_bytes([], out["candidatePaths"], shared=shared)
     return out
 
 
-def clean_blockers(entries: list[dict], jobs: dict | None = None, *, include_overflow: bool = True) -> list[dict]:
+def clean_blockers(entries: list[dict], jobs: dict | None = None, *, include_overflow: bool = True, shared: ReapReport | None = None) -> list[dict]:
     """What keeps the most bytes, by reason: the top ten, so a pass that frees nothing says why. `jobs` is the job sweep's own view
     ({reason: {"items", "bytes"}}): a job it could not touch counts once, with the bytes its last audit sized. Overflow-volume
     entries (`overflow-retention`) live on the external overflow drive, not the system disk, so full/steady passes exclude them
     from internal-disk blockers while `--only overflow-retention` keeps them."""
-    totals: dict = {}
+    totals, groups = {}, {}
     for entry in entries:
         if "keep" in entry:
             if not include_overflow and entry.get("name") == "overflow-retention":
@@ -4529,7 +4551,9 @@ def clean_blockers(entries: list[dict], jobs: dict | None = None, *, include_ove
             head = entry["keep"].split(":")[0].split(";")[0]
             found = totals.setdefault(head, {"reason": head, "items": 0, "bytes": 0})
             found["items"] += 1
-            found["bytes"] += entry.get("bytes") or 0
+            groups.setdefault(head, []).append(entry)
+    for head, found in groups.items():
+        totals[head]["bytes"] = clean_total(found, shared)
     for head, held in (jobs or {}).items():
         found = totals.setdefault("job:" + head, {"reason": "job:" + head, "items": 0, "bytes": 0})
         found["items"] += held["items"]
@@ -4560,9 +4584,9 @@ def clean_archive_window_reset(previous: dict, entry: dict) -> bool:
     return field in previous and field in entry and previous[field] < entry[field]
 
 
-def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False) -> int:
-    """An eligible job or worktree already includes its output. Count each outermost
-    folder once, without treating a loose-file batch as the entire temp directory."""
+def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False, shared: ReapReport | None = None) -> int:
+    """An eligible job or worktree already includes its output. Count each outermost folder once, and once what they share
+    (`shared`), without treating a loose-file batch as the entire temp directory."""
     paths, batches, total = dict(job_paths), {}, 0
     for entry in entries:
         if entry["name"] == "overflow-retention" and not include_overflow:
@@ -4574,8 +4598,8 @@ def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False
             paths[path] = entry["bytes"]
         else:
             total += entry["bytes"]
-    return total + sum(batches.values()) + sum(size for path, size in paths.items()
-                                               if not any(str(p) in paths for p in Path(path).parents))
+    return total + sum(batches.values()) + (shared or ReapReport()).total(
+        {path: size for path, size in paths.items() if not any(str(p) in paths for p in Path(path).parents)})
 
 
 def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, report: bool = True, policy: dict | None = None,
@@ -4618,6 +4642,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     preview, job_paths, preview_bytes = [], {}, 0
     include_overflow = chosen == {"overflow-retention"}
     removed_total, current, sizes, last_entries = 0, initial, {}, []
+    shared = ReapReport(eager=not dry_run)  # every total of this pass counts data that several items share once
+    removed_paths, removed_other = {}, 0
     for position, rung_id in enumerate(rungs):
         if position and not steady and (current["goalMet"] is not False or stopped):
             break  # the goal is reached (or cannot be measured: then nothing is escalated on a guess): the rest of the ladder is not planned
@@ -4652,7 +4678,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                 entry["sizeComplete"] = True
             else:
                 entry["bytes"], entry["sizeComplete"] = known or (0, True)
-        clean_size_all(to_size)
+        clean_size_all(to_size, shared)
         sizes.update({clean_entry_key(e): (e["bytes"], e["sizeComplete"]) for e in to_size})
         clean_tool_thresholds(entries)
         clean_apply_tool_prune_skips(entries)
@@ -4674,8 +4700,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                 continue
             merged[key] = entry
         report_rung = {"rung": CLEAN_STEADY if steady else position, "name": rung["name"], "candidates": len(found),
-                       "candidateBytes": sum(e["bytes"] for e in found), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
-        free_before = clean_free()
+                       "candidateBytes": clean_total(found, shared), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
+        free_before, rung_paths, rung_other = clean_free(), {}, 0
         sweeps = rung["job"] is not None and "finished-jobs" in chosen
         act = not dry_run and (steady or (initial["goalMet"] is not True and current["goalMet"] is not True))
         if act and (sweeps or any("keep" not in e for e in entries)):
@@ -4717,7 +4743,10 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                         clean_remember_refusal(entry, entry["keep"])
                     if entry.get("outcome") in CLEAN_DONE:
                         report_rung["done"] += 1
-                        report_rung["removedBytes"] += entry["removedBytes"] if "removedBytes" in entry else (entry.get("bytes") or 0)
+                        if "removedBytes" in entry:
+                            rung_other += entry["removedBytes"]  # a tool's own prune: what its cache shrank by
+                        else:
+                            rung_paths[key] = entry.get("bytes") or 0
                     if entry.get("stopped"):
                         stopped = entry["stopped"]
                         held = getattr(REAP_CLEANUP_OWNER, "held", None)
@@ -4727,9 +4756,9 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                     if not steady:
                         current = clean_occupancy(clean_disk(), low)
                 if sweeps and not stopped and (steady or current["goalMet"] is not True):
-                    swept = clean_job_sweep(rung, False, run_id, None if steady else (lambda: clean_occupancy(clean_disk(), low)["goalMet"] is True))
+                    swept = clean_job_sweep(rung, False, run_id, None if steady else (lambda: clean_occupancy(clean_disk(), low)["goalMet"] is True), shared)
                     report_rung["done"] += swept.get("changedJobs", 0)
-                    report_rung["removedBytes"] += swept["removedBytes"]
+                    rung_paths.update(swept["removedPaths"])
                     report_rung["jobs"] = {k: swept[k] for k in ("jobs", "items", "removedBytes", "incomplete")}
                     errors.extend(swept["errors"])
                     jobs_kept = swept["kept"]
@@ -4737,7 +4766,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                     if not steady:
                         current = clean_occupancy(clean_disk(), low)
         elif dry_run and sweeps:
-            swept = clean_job_sweep(rung, True, run_id)
+            swept = clean_job_sweep(rung, True, run_id, shared=shared)
             report_rung["jobs"] = {k: swept[k] for k in ("jobs", "items", "candidateBytes", "incomplete")}
             job_paths.update(swept["candidatePaths"])
             errors.extend(swept["errors"])
@@ -4746,12 +4775,15 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             report_rung["jobs"]["repeatedHolds"] = swept["repeatedHolds"]
         if dry_run:
             preview.extend(found)
-            cumulative = clean_preview_bytes(preview, job_paths, include_overflow)
+            cumulative = clean_preview_bytes(preview, job_paths, include_overflow, shared)
             report_rung["candidateBytes"] = max(0, cumulative - preview_bytes)
             preview_bytes = max(preview_bytes, cumulative)
         free_after = clean_free()
         report_rung["freedBytes"] = None if dry_run or None in (free_before, free_after) else free_after - free_before
-        removed_total += report_rung["removedBytes"]
+        report_rung["removedBytes"] = shared.total(rung_paths) + rung_other
+        removed_paths.update(rung_paths)
+        removed_other += rung_other
+        removed_total = shared.total(removed_paths) + removed_other
         report_rung["goalMet"] = None if steady else (initial["goalMet"] if dry_run else clean_occupancy(clean_disk(), low)["goalMet"])
         reports.append(report_rung)
     if not dry_run and not steady and clean_occupancy(clean_disk(), low)["goalMet"] is not True:
@@ -4760,7 +4792,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                  and not str(e["keep"]).startswith("job-folder")]
         for entry in sized:
             entry["paths"] = entry["sizePaths"]
-        clean_size_all(sized)  # size only reported blockers still present on the last rung
+        clean_size_all(sized, shared)  # size only reported blockers still present on the last rung
         for entry in sized:
             entry["paths"] = []
     dedupe_out = clean_dedupe(chosen, dry_run, policy) if CLEAN_DEDUPE_NAME in chosen and not stopped and (dry_run or steady or current["goalMet"] is not True) else None
@@ -4776,7 +4808,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     done = [e for e in all_entries if e.get("outcome") in CLEAN_DONE]
     failed = [e for e in all_entries if e.get("outcome") and e not in done and "keep" not in e]
     candidates = [e for e in all_entries if "keep" not in e]
-    candidate_bytes = clean_preview_bytes(candidates, job_paths, include_overflow) if dry_run else sum(e["bytes"] for e in candidates)
+    candidate_bytes = clean_preview_bytes(candidates, job_paths, include_overflow, shared) if dry_run else clean_total(candidates, shared)
     freed = None if dry_run or not (disk and after) else after["freeBytes"] - disk["freeBytes"]
     out = {"dryRun": dry_run, "deep": deep, "mode": CLEAN_STEADY if steady else ("ladder" if len(rungs) > 1 else "routine"), "disk": disk,
            "cleanAtPercent": high, "cleanToPercent": low,
@@ -4788,7 +4820,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                        "removedBytes": None if dry_run else removed_total, "freedBytes": freed,
                        "freedNote": ("removed more than the volume gained: other writers used the space meanwhile" if freed is not None and removed_total > 0 and freed < removed_total * 0.5
                                      else "nothing was removed; free space fell because other programs wrote" if freed is not None and freed < 0 and not removed_total else None)},
-           "rungs": reports, "topBlockers": clean_blockers(all_entries, jobs_kept, include_overflow=(only is not None and "overflow-retention" in chosen)), "byRule": clean_by_rule(all_entries, sorted(chosen)),
+           "rungs": reports, "topBlockers": clean_blockers(all_entries, jobs_kept, include_overflow=(only is not None and "overflow-retention" in chosen), shared=shared),
+           "byRule": clean_by_rule(all_entries, sorted(chosen), shared),
            "items": [clean_shown(e) for e in all_entries], "skippedRepos": skipped,
            "errors": errors + [{"clean": e["name"], "path": clean_tilde(e.get("path") or ""), "error": e["outcome"], "reason": e.get("reason")} for e in failed]}
     if dedupe_out is not None:
@@ -5131,11 +5164,12 @@ def clean_dedupe_metadata(fd: int, *, expected_nlink: int = 1):
         return None
 
 
-def clean_dedupe_identity(info, *, link_group: bool = False):
-    """Full file identity, or ctime-insensitive identity when sequentially replacing sibling hardlinks of one inode."""
-    if link_group:
-        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_nlink)
-    return clean_compress_identity(info)
+def clean_dedupe_identity(info, nlink: int | None = None):
+    """Full file identity against the scan. With `nlink`, a hard link whose siblings this pass is replacing one by one: each replacement
+    lowers the link count and moves ctime, so the count expected now is compared and ctime left out."""
+    if nlink is not None:
+        return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode, nlink)
+    return (*clean_compress_identity(info), info.st_mode)
 
 
 def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired, *, expected_nlink: int | None = None):
@@ -5147,13 +5181,14 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired, *, 
     temp_fd = None
     published = False
     created = None
-    link_group = expected_nlink is not None
-    nlink = expected_nlink if link_group else 1
+    nlink = 1 if expected_nlink is None else expected_nlink
     try:
-        expected = (scanned.st_dev, scanned.st_ino, scanned.st_size, scanned.st_mtime_ns, nlink) if link_group else clean_compress_identity(scanned)
         with os.fdopen(os.open(name, CLEAN_DEDUPE_READ, dir_fd=parent), 'rb') as old:
-            if clean_dedupe_identity(os.fstat(old.fileno()), link_group=link_group) != expected:
+            info = os.fstat(old.fileno())
+            if info.st_nlink != nlink or clean_dedupe_identity(info, expected_nlink) != clean_dedupe_identity(scanned, expected_nlink):
                 return 'changed'
+            # Nothing of this pass touches the file from here to the rename: any later content, mode, owner or xattr change moves its ctime.
+            live = clean_dedupe_identity(info)
             metadata = clean_dedupe_metadata(old.fileno(), expected_nlink=nlink)
         if metadata is None:
             return 'metadataKept'
@@ -5175,7 +5210,7 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired, *, 
             return 'changed'
         if clean_compress_identity(os.fstat(temp_fd)) != clean_compress_identity(created):
             raise OSError('dedupe-temp-changed')
-        os.fchmod(temp_fd, stat.S_IMODE(scanned.st_mode))
+        os.fchmod(temp_fd, stat.S_IMODE(info.st_mode))
         os.utime(temp_fd, ns=(scanned.st_atime_ns, scanned.st_mtime_ns))
         ready = clean_compress_identity(os.fstat(temp_fd))
         if expired():
@@ -5185,7 +5220,7 @@ def clean_dedupe_swap(source, target, scanned, digest, clone, held, expired, *, 
         if expired():
             return 'deferred'
         if (not os.path.samestat(os.fstat(parent), os.lstat(folder)) or reap_canon(folder) != folder
-                or clean_dedupe_identity(os.lstat(name, dir_fd=parent), link_group=link_group) != expected
+                or clean_dedupe_identity(os.lstat(name, dir_fd=parent)) != live
                 or clean_compress_identity(os.lstat(temp, dir_fd=parent)) != ready):
             return 'changed'
         os.rename(temp, name, src_dir_fd=parent, dst_dir_fd=parent)
@@ -5594,7 +5629,7 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min
 
 def clean_compress_stale_temp(path: str) -> None:
     """A temporary clone left by a compress-logs run that was killed: its writer's pid is in its name; once that process is gone the
-    clone (never the original) goes."""
+    clone (never the original) goes, unless a retention marker keeps its folder."""
     pid = path.rpartition(f".{CLEAN_COMPRESS_TEMP}-")[2].removesuffix(".gz")
     if not pid.isdigit() or int(pid) == os.getpid():
         return
@@ -5607,7 +5642,7 @@ def clean_compress_stale_temp(path: str) -> None:
         return
     try:
         info = os.lstat(path)
-        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid():
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and not clean_compress_marked(os.path.dirname(path)):
             os.unlink(path)
     except OSError:
         pass
