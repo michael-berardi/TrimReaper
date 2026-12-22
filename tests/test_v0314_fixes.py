@@ -119,7 +119,11 @@ class NpmInUse(Home):
     def test_what_is_not_certainly_a_runner_counts_as_an_install(self):
         """An option may take the next word as its value: `npm --prefix test ci` installs in a folder called test."""
         for command, named in (("npm --prefix test ci", "unknown"), ("npm -C run install", "unknown"), ("npm -w test i foo", "unknown"),
-                               ("npm --prefix=test ci", "ci"), ("npm --silent run build", "run"), ("npm -s test", "test"), ("npm -y exec x", "exec"),
+                               ("npm --prefix=/my test ci", "unknown"), ("node /p/npm-cli.js --prefix=/my test ci", "unknown"),
+                               ("/My Node/node --no-warnings /My Node/npm-cli.js ci", "ci"), ("/My Tools/npm run/npm-cli.js ci", "run/npm-cli.js"),
+                               ("env A=1 B=2 C=3 D=4 npm install", "install"), ("nice -n 10 node /p/npm-cli.js ci", "ci"),
+                               ("caffeinate -i -s -t 90 npm ci", "ci"), ("sh -c npm run build && npm ci", "ci"), ("sh -c npm test && npx tool", "exec"),
+                               ("npm run a && npm run b", "run"), ("npm --silent run build", "run"), ("npm -s test", "test"), ("npm -y exec x", "exec"),
                                ("node --no-warnings --max-old-space-size=4096 --disable-proto=delete /p/npm-cli.js ci", "ci"),
                                ("node -r /p/a.js --require /p/b.js --title x /p/npm-cli.js install", "install"),
                                ("node --a --b --c --d /p/npx-cli.js tool", "exec"), ("npm", "unknown"), ("npm --version", "unknown"),
@@ -160,9 +164,12 @@ class NpmInUse(Home):
                 clean.clean_npm_gate("npx")
         # the server hides its path and started a tool of some project: that `node_modules` says nothing about the server's own folder
         elsewhere = ps(*hidden, (12, 11, HOUR, "node /work/site/node_modules/esbuild/bin/esbuild"))
-        with mock.patch.object(clean, "clean_run", fake_ps([elsewhere])), \
-                self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
-            clean.clean_npm_gate("npx")
+        # or it started another npx, whose folder is the other one's own
+        another = ps(*hidden, (12, 11, HOUR, "npm exec helper"), (13, 12, HOUR, "node /h/.npm/_npx/cd34/node_modules/.bin/helper"))
+        for rows in (elsewhere, another):
+            with self.subTest(rows=rows), mock.patch.object(clean, "clean_run", fake_ps([rows])), \
+                    self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
+                clean.clean_npm_gate("npx")
 
     def test_a_process_list_that_cannot_be_read_keeps_everything(self):
         with mock.patch.object(clean, "clean_run", return_value=(1, "")), self.assertRaisesRegex(clean.ReapRefused, "probe-failed:ps"):

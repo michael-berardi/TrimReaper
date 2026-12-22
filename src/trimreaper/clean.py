@@ -413,6 +413,7 @@ def clean_program(token: str) -> str:
 CLEAN_NPM_RUNNERS = frozenset({"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"})
 CLEAN_NPM_EXEC = frozenset({"exec", "x"})
 CLEAN_NPM_FLAGS = frozenset({"-s", "--silent", "-q", "--quiet", "-d", "-dd", "-ddd", "--verbose", "-y", "--yes"})   # these take no value
+CLEAN_NPM_STARTERS = frozenset({"env", "nice", "nohup", "sudo", "doas", "time", "timeout", "caffeinate", "command", "exec", "node", "sh", "bash", "zsh"})
 CLEAN_NPM_FETCH_SECONDS = 600     # an npx younger than this may still be fetching, whatever it has started
 
 
@@ -441,27 +442,22 @@ def clean_ps_rows() -> list[tuple[str, str, float, str]]:
 
 def clean_npm_command(command: str) -> str | None:
     """None when the command line runs no npm; else its npm command (`install`, `run`, ...), `exec` for npx, `unknown` when that is not
-    certain. npm may be named in the first four words, or later when only options stand between it and its interpreter; the word after an
-    option may be the option's value (`node -r hook.js npm-cli.js`). In the same way `npm --prefix test ci` is an install in a folder
-    called test, so the command is read only when nothing before it could take it as a value."""
-    words, script = command.split(), False   # script: a word that no option before it can have taken, so the interpreter runs that
+    certain. `ps` shows no quotes, so `--prefix="/my test" ci` reads as `--prefix=/my test ci`: the word right after npm is its command, and
+    behind any option that can hold a value nothing is certain. npm is a path or a script name wherever it stands; the plain word counts
+    near the start, behind nothing but options, settings and starters (`env A=1`, `nice -n 10`), and after another npm (`npm test && npm ci`).
+    With more than one the most careful answer counts."""
+    words, found, lead = command.split(), None, True
     for index, word in enumerate(words):
-        if index > 3 and script:
-            break
-        if word.startswith("-"):
-            continue
         program = clean_program(word)
-        if program == "npx":
-            return "exec"
-        if program == "npm":
-            for named in words[index + 1:]:
-                if not named.startswith("-"):
-                    return "exec" if named.lower() in CLEAN_NPM_EXEC else named.lower()
-                if "=" not in named and named not in CLEAN_NPM_FLAGS:
-                    break
-            return "unknown"
-        script = script or (index > 0 and (not words[index - 1].startswith("-") or "=" in words[index - 1]))
-    return None
+        if program in ("npm", "npx") and not word.startswith("-") and (
+                index <= 3 or lead or found or "/" in word or word.lower() != program):
+            after = next((w.lower() for w in words[index + 1:] if w not in CLEAN_NPM_FLAGS), "-")
+            named = "exec" if program == "npx" or after in CLEAN_NPM_EXEC else "unknown" if after.startswith("-") else after
+            careful = {**dict.fromkeys(CLEAN_NPM_RUNNERS, 1), "exec": 2, None: 0}
+            if careful.get(named, 3) > careful.get(found, 3):
+                found = named
+        lead = lead and (word.startswith("-") or "=" in word or word.isdigit() or program in CLEAN_NPM_STARTERS)
+    return found
 
 
 def clean_npm_gate(kind: str) -> None:
@@ -486,7 +482,8 @@ def clean_npm_gate(kind: str) -> None:
         pending = list(started)
         while pending:
             child = pending.pop()
-            if child[0] not in seen:
+            # An npx that the program started has a turn of its own in this loop: its folder is not the one this program runs from.
+            if child[0] not in seen and clean_npm_command(child[3]) != "exec":
                 seen.add(child[0])
                 below.append(child[3])
                 pending.extend(children.get(child[0], []))

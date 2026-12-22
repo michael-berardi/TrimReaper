@@ -357,6 +357,14 @@ class Move(Tree):
             offload.move_one(item, False)
         self.assertEqual((item["path"].is_symlink(), self.leftovers()), (False, []))
 
+    def test_a_slash_at_the_end_hides_nobody_who_works_there(self):
+        folder = self.home / "a folder"
+        folder.mkdir()
+        table = {**NOBODY, "filesFolded": [("7", "zsh", "cwd", core.reap_fold(os.path.realpath(folder)))]}
+        for name in (folder, str(folder), f"{folder}/"):
+            with self.subTest(name=name), self.assertRaisesRegex(core.ReapRefused, "in-use:"):
+                offload.nobody_has(name, table)
+
     def test_every_check_for_someone_using_a_folder_knows_both_its_names(self):
         source = Path(offload.__file__).read_text()
         self.assertEqual(source.count("core.reap_holders("), 1, "only nobody_has asks, and it asks for the name used and the resolved one")

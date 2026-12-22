@@ -868,6 +868,7 @@ def beside(path: Path, state: str) -> Path:
 def nobody_has(tree: Path | str, table: dict) -> None:
     """ReapRefused while a process has `tree` open, works in it or names it. A process is listed with the resolved path, and a command line may
     say either: with a link on the way (an overflow root that is one, say) the name used here alone finds nobody."""
+    tree = os.fspath(Path(tree))   # without a slash at the end, which no process is listed with
     real = os.path.join(os.path.realpath(os.path.dirname(tree)), os.path.basename(tree))
     for root in dict.fromkeys((str(tree), real)):
         core.reap_holders(root, root, table)
