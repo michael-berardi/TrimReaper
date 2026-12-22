@@ -345,6 +345,22 @@ class Move(Tree):
             offload.move_one(item, False)
         self.assertEqual((item["path"].is_symlink(), self.leftovers()), (False, []))
 
+    def test_an_overflow_root_that_is_a_link_hides_nobody_who_has_the_copy_open(self):
+        """The system lists an open file by its resolved path, the configured root may be a link to it."""
+        item, linked = self.item(), self.home / "overflow-link"
+        linked.symlink_to(self.root)
+        item["dest"] = linked / item["dest"].relative_to(self.root)
+        def probe():
+            [partial] = self.mirror.glob(".offload-*.partial")
+            return {**NOBODY, "filesFolded": [("7", "tail", "4", core.reap_fold(f"{os.path.realpath(partial)}/top.txt"))]}
+        with mock.patch.object(core, "reap_process_table", side_effect=probe), self.assertRaisesRegex(core.ReapRefused, "in-use:open-handle:7"):
+            offload.move_one(item, False)
+        self.assertEqual((item["path"].is_symlink(), self.leftovers()), (False, []))
+
+    def test_every_check_for_someone_using_a_folder_knows_both_its_names(self):
+        source = Path(offload.__file__).read_text()
+        self.assertEqual(source.count("core.reap_holders("), 1, "only nobody_has asks, and it asks for the name used and the resolved one")
+
     def test_undoing_a_move_overwrites_nothing(self):
         item = self.item()
         path, dest, real = item["path"], item["dest"], os.unlink

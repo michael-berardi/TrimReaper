@@ -467,7 +467,7 @@ def parent_active(item: dict, quiet: float, table: dict, now: float, shared: dic
             watched.append(target)
     try:
         for place in watched:
-            core.reap_holders(place, place, table)
+            nobody_has(place, table)
     except core.ReapRefused as refused:
         return f"parent-active: {refused}"
     return None
@@ -696,7 +696,7 @@ def refusal(item: dict, stats: dict, table: dict, now: float, statuses: dict) ->
     if active:
         return active
     try:
-        core.reap_holders(str(path), str(path), table)
+        nobody_has(path, table)
     except core.ReapRefused as refused:
         return str(refused)
     return None
@@ -865,14 +865,20 @@ def beside(path: Path, state: str) -> Path:
     return path.parent / f".offload-{path.name}.{state}"
 
 
+def nobody_has(tree: Path | str, table: dict) -> None:
+    """ReapRefused while a process has `tree` open, works in it or names it. A process is listed with the resolved path, and a command line may
+    say either: with a link on the way (an overflow root that is one, say) the name used here alone finds nobody."""
+    real = os.path.join(os.path.realpath(os.path.dirname(tree)), os.path.basename(tree))
+    for root in dict.fromkeys((str(tree), real)):
+        core.reap_holders(root, root, table)
+
+
 def in_use(*trees: Path) -> str | None:
     """Who has one of these trees open, works in it or names it on a command line, by a fresh probe; None when nobody does."""
     table = core.reap_process_table()
     try:
         for tree in trees:
-            real = os.path.join(os.path.realpath(tree.parent), tree.name)
-            for root in dict.fromkeys((str(tree), real)):
-                core.reap_holders(root, root, table)
+            nobody_has(tree, table)
     except core.ReapRefused as refused:
         return str(refused)
     return None
@@ -1176,7 +1182,7 @@ def move_one(item: dict, dry_run: bool, cfg: dict | None = None) -> dict:
     # regeneration touched it. Never swap in that case.
     try:
         for tree in (path, partial):
-            core.reap_holders(str(tree), str(tree), table)
+            nobody_has(tree, table)
     except core.ReapRefused:
         remove_copy(partial)
         raise
@@ -1493,7 +1499,7 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
         stats = tree_stats(mirror)
         try:
             table = table or core.reap_process_table()
-            core.reap_holders(str(mirror), str(mirror), table)
+            nobody_has(mirror, table)
         except core.ReapRefused as refused:
             kept.append({"path": str(mirror), "why": str(refused)})
             continue
@@ -1675,7 +1681,7 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
                 continue
             try:
                 table = table or core.reap_process_table()
-                core.reap_holders(str(partial), str(partial), table)
+                nobody_has(partial, table)
             except core.ReapRefused as refused:
                 kept.append({"path": str(partial), "why": str(refused)})
                 continue
@@ -1759,7 +1765,7 @@ def prune_dangling(dry_run: bool = False) -> dict:
             kept.append({"path": str(link), "to": target, "why": "target-parent-missing"})
             continue
         try:
-            core.reap_holders(str(link), str(link), table)
+            nobody_has(link, table)
         except core.ReapRefused as refused:
             kept.append({"path": str(link), "to": target, "why": str(refused)})
             continue

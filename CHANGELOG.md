@@ -12,6 +12,7 @@ A 460 GB disk stood at 88% while every tick ran for up to 100 minutes and remove
 - **A tool cache too large to size is still cleaned** by the tool's own routine cleaner, at most every 6 hours. Before, `size-time-limit` kept the uv cache for good.
 - **A tool that starts while its cache is being measured keeps it.** The check for a running tool came only before the measuring, which can take 20 seconds; it now comes again right before the cleaner starts.
 - **`audit` names who holds the purgeable space** on macOS: the Spotlight index, Photos, downloadable assets. On that disk the Spotlight index held 44 to 67 GB, and the audit showed it only as part of one total. The query runs in a child process and changes nothing.
+- **An overflow root that is a link hides nobody.** The system lists an open file by its resolved path. With `offload.root` set to a link, a process that had the fresh copy open was not found, so the copy could change after it had become the only one. Every such check now asks for both names.
 
 ## 0.31.3 (2026-12-22)
 
