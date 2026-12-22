@@ -244,18 +244,28 @@ class TickBounds(Home):
         self.build(scratch=12, jobs=3)
         real = core.reap_audit_item
 
+        # A clock of its own: the time an item spends is the time it takes for itself, however busy the machine is.
+        clock, offered = [time.monotonic()], {"scratch": 0.0, "jobs": 0.0}
+
+        def tell():
+            clock[0] += 1e-6
+            return clock[0]
+
         def greedy(item, blocker, ctx, deadline, *rest):
-            time.sleep(core.reap_audit_share(ctx, deadline, rest[0] if rest else 1))   # every item spends all it is offered
+            share = core.reap_audit_share(ctx, deadline, rest[0] if rest else 1)
+            clock[0] += share   # every item spends all it is offered
+            offered["jobs" if "/trimreaper/jobs/" in item["path"] else "scratch"] += share
             return real(item, blocker, ctx, deadline, *rest)
 
-        began = time.monotonic()
-        with mock.patch.object(core, "reap_audit_item", greedy):
+        began = clock[0]
+        with mock.patch.object(core, "reap_audit_item", greedy), mock.patch.object(core.time, "monotonic", tell):
             out = self.tick_status()
-        self.assertLess(time.monotonic() - began, 10 * core.REAP_AUDIT_OVERRUN + 1.5)
+        self.assertLess(clock[0] - began, 10 * core.REAP_AUDIT_OVERRUN + 0.1)
         self.assertTrue(all(e["bytes"] for e in out["agentScratch"]) and len(out["agentScratch"]) == 12,
                         [(e["state"], e["blocking"], e["bytes"], e.get("sizeReason")) for e in out["agentScratch"]])
         fresh = [j for j in out["jobs"] if not j.get("cached")]
         self.assertGreaterEqual(len(fresh), 1, out["jobs"])                     # scratch ran first and did not starve the job audits
+        self.assertGreater(offered["jobs"], 10 * 0.4 * 0.5, offered)
         self.assertTrue(all(j["bytes"] for j in fresh))
 
     def test_the_tick_budget_is_capped_at_the_absolute_maximum_whatever_the_policy_says(self):
