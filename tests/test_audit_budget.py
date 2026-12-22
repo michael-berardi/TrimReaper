@@ -63,6 +63,19 @@ class BudgetPolicy(Home):
         self.assertEqual(core.reap_audit_budget(False), 10)  # the explicit status keeps the plain value
 
 
+class SimulatedTime:
+    """core's `time`, with a monotonic clock that moves only when the test says so: a loaded machine cannot spend an audit's budget."""
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 class ScratchShare(Home):
     config_extra = {"scratchRoot": "~/.cache/agent-scratch"}
     core_disk_percent = 50
@@ -82,14 +95,14 @@ class ScratchShare(Home):
             job = f"J-071{number}"
             self.cli("job", "add", job, "--status", "running")
             (self.home / ".cache/trimreaper/jobs" / job / "wt").mkdir(parents=True)
-        real = core.reap_audit_item
+        real, clock = core.reap_audit_item, SimulatedTime()
 
         def heavy(item, blocker, ctx, deadline, *rest):
             if item["class"] != "agent-scratch":  # a worktree that sizes for as long as it is allowed (up to 10 s)
-                time.sleep(max(0.0, min(10.0, deadline - time.monotonic())))
+                clock.now += max(0.0, min(10.0, deadline - clock.now))
             return real(item, blocker, ctx, deadline, *rest)
 
-        with mock.patch.object(core, "reap_audit_item", heavy):
+        with mock.patch.object(core, "reap_audit_item", heavy), mock.patch.object(core, "time", clock):
             out = core.reap_audit(None, 10, True, 5)  # the jobs below outlast the whole budget; scratch was audited before them
         reasons = [e["blocking"] for e in out["agentScratch"]]
         self.assertEqual(len(reasons), 6)
@@ -105,7 +118,7 @@ class ScratchShare(Home):
             seen.append(seconds)
             return real(path, seconds, *args, **kwargs)
 
-        with mock.patch.object(core, "reap_metadata_size", spy):
+        with mock.patch.object(core, "reap_metadata_size", spy), mock.patch.object(core, "time", SimulatedTime()):
             core.reap_audit(None, 10, True, 40)
         # scratch has 40% of the 40 s budget: the first of four folders gets a quarter of that, never all of it (a quick folder hands its
         # time on to the rest)
