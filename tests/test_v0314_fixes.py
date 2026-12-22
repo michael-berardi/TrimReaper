@@ -1,0 +1,306 @@
+"""0.31.4: what kept a 460 GB disk at 88% on 2026-12-22, while every tick ran for an hour and a half and removed 92 MB."""
+from __future__ import annotations
+
+import json
+import os
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from helpers import DAY, Home
+from trimreaper import clean, core
+
+EMPTY_TABLE = {"files": [], "commands": []}
+HOUR = 3600.0
+
+
+def ps(*rows) -> list:
+    """(pid, parent, age in seconds, command line) of the processes a fake `ps` shows."""
+    return list(rows)
+
+
+def fake_ps(looks: list):
+    """clean_run answering `ps` in the columns it is asked for; each look gets the next of `looks`, the last one repeats."""
+    def run(argv, *args, **kwargs):
+        rows = looks.pop(0) if len(looks) > 1 else looks[0]
+        lines = []
+        for pid, parent, age, command in rows:
+            age = int(age)
+            if "etime" in argv[-1]:
+                lines.append(f"{pid} {parent} {age // 86400}-{age % 86400 // 3600:02}:{age % 3600 // 60:02}:{age % 60:02} {command}")
+            else:
+                lines.append(f"{pid} {command}")
+        return 0, "\n".join(lines) + "\n"
+    return run
+
+
+class IdleWalkBudget(Home):
+    def folder(self, files: int = 600) -> Path:
+        path = self.home / "big"
+        for index in range(files):
+            self.put(path, f"d{index % 7}/f{index}.txt", b"x")
+        self.age(path, 30)
+        return path
+
+    def walk_taking(self, seconds: float):
+        """A clock that says each look at it costs `seconds`."""
+        ticks = iter(range(10 ** 9))
+        return mock.patch.object(clean.time, "monotonic", lambda: next(ticks) * seconds)
+
+    def test_the_policy_decides_how_long_a_walk_may_take(self):
+        path = self.folder()
+        self.write_config({"policy": {"agentScratchIdleMaxSeconds": 40}})
+        with self.walk_taking(3.0):   # about 10 s in all: over the old fixed 5 s, within the policy's 40 s
+            newest = clean.clean_newest_change(str(path), None)
+        self.assertLess(newest, time.time() - 29 * DAY)
+
+    def test_an_unfinished_walk_keeps_the_folder_and_names_the_policy_limit(self):
+        path = self.folder()
+        self.write_config({"policy": {"agentScratchIdleMaxSeconds": 2}})
+        with self.walk_taking(3.0), self.assertRaisesRegex(clean.ReapRefused, r"^idle-budget-time-exceeded:2s$"):
+            clean.clean_idle_days(str(path), None)
+
+    def test_no_time_at_all_keeps_even_a_tiny_folder(self):
+        path = self.folder(3)
+        with mock.patch.object(clean, "reap_scratch_idle_budget", return_value={"entries": 1, "bytes": 0, "seconds": 0}), \
+                self.assertRaisesRegex(clean.ReapRefused, "idle-budget-time-exceeded:0s"):
+            clean.clean_idle_days(str(path), None)
+
+    def test_the_walks_of_one_pass_share_a_budget_but_the_last_look_does_not(self):
+        self.write_config({"policy": {"agentScratchIdleMaxSeconds": 40}})
+        clean.CLEAN_MEMO.data = {"idle-walk-spent": clean.CLEAN_IDLE_PASS_SECONDS}
+        self.addCleanup(setattr, clean.CLEAN_MEMO, "data", None)
+        self.assertEqual(clean.clean_idle_walk_seconds(), clean.CLEAN_IDLE_SPENT_SECONDS)
+        self.assertEqual(clean.clean_idle_walk_seconds(fresh=True), 40)
+
+    def test_a_change_during_the_last_look_is_seen(self):
+        path = self.folder(20)
+        self.assertGreater(clean.clean_idle_days(str(path), None), 29)   # the planning answer is cached
+        (path / "d0" / "f0.txt").write_bytes(b"new")
+        self.assertLess(clean.clean_idle_days(str(path), None, fresh=True), 1)
+
+
+class NpmInUse(Home):
+    def setUp(self):
+        super().setUp()
+        self.cache = self.home / ".npm" / "_cacache"
+        self.put(self.cache, "content-v2/blob", b"x" * 8192)
+        self.tool = self.home / "fake-npm"
+        self.tool.write_text(f"#!/bin/sh\nrm -rf '{self.cache}'\n")
+        self.tool.chmod(0o755)
+        spec = next(dict(t) for t in REAL_TOOLS if t["name"] == "npm")
+        spec.update(argv=[str(self.tool)], where=lambda: [str(self.cache)], minBytes=0)
+        self.table = dict(EMPTY_TABLE)
+        for patch in (mock.patch.object(clean, "CLEAN_TOOLS", (spec,)),
+                      mock.patch.object(clean, "reap_process_table", lambda: self.table)):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def run_npm(self, *looks) -> dict:
+        """One real pass; each look at the processes gets the next of `looks` (the last one repeats)."""
+        with mock.patch.object(clean, "clean_run", fake_ps(list(looks))), mock.patch.object(clean, "clean_installed", return_value=None):
+            out = self.cli("clean", "--only", "npm", "--no-escalate", "--no-report")
+        return next(i for i in out["items"] if i["name"] == "npm")
+
+    SERVER = ps((10, 1, 5 * HOUR, "npm exec some-server --port 1"), (11, 10, 5 * HOUR, "node /h/.npm/_npx/ab12/node_modules/.bin/some-server"),
+                (12, 1, 9 * HOUR, "npm run dev"), (13, 12, 9 * HOUR, "node server.js"))
+
+    def test_a_server_that_npx_started_does_not_keep_the_cache(self):
+        self.assertEqual(self.run_npm(self.SERVER).get("outcome"), "cleaned")
+        self.assertFalse(self.cache.exists())
+
+    def test_an_install_in_progress_keeps_it(self):
+        for command in ("npm install", "npm ci --prefix site", "node /opt/bin/npm-cli.js i left-pad", "npm --prefix site run build", "npm"):
+            item = self.run_npm(ps((20, 1, 5 * HOUR, command), (21, 20, 5 * HOUR, "sh -c node install.js")))
+            self.assertRegex(item.get("keep", ""), r"^in-use:npm-", command)
+        self.assertTrue(self.cache.exists())
+
+    def test_an_npx_that_may_still_be_fetching_keeps_it(self):
+        young = ps((30, 1, 60, "npx some-server"), (31, 30, 50, "sh -c node postinstall.js"))
+        childless = ps((30, 1, 5 * HOUR, "npm exec some-server"))
+        for rows in (young, childless):
+            self.assertRegex(self.run_npm(rows).get("keep", ""), "^in-use:npx-may-be-fetching")
+        self.assertTrue(self.cache.exists())
+
+    def test_an_open_cache_file_keeps_it(self):
+        self.table = {"files": [("40", "node", "7", str(self.cache / "content-v2" / "blob"))], "commands": []}
+        self.assertRegex(self.run_npm(self.SERVER).get("keep", ""), "^in-use:open-handle:40")
+        self.assertTrue(self.cache.exists())
+
+    def test_an_install_that_starts_after_the_plan_keeps_it(self):
+        item = self.run_npm(self.SERVER, self.SERVER, self.SERVER, ps((50, 1, 0, "npm install")))   # looks: the plan's two, the run's first
+        self.assertRegex(item.get("keep", ""), "^in-use:npm-install")
+        self.assertTrue(self.cache.exists())
+
+    def test_an_npx_folder_stays_while_a_running_npx_hides_where_its_program_is(self):
+        with mock.patch.object(clean, "clean_run", fake_ps([self.SERVER])):
+            clean.clean_npm_gate("npx")   # its program names its folder: the open-handle probe protects that one, the others may go
+        hidden = ps((10, 1, 5 * HOUR, "npm exec some-server"), (11, 10, 5 * HOUR, "some-server"))
+        with mock.patch.object(clean, "clean_run", fake_ps([hidden])):
+            clean.clean_npm_gate("npm")
+            with self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
+                clean.clean_npm_gate("npx")
+
+    def test_a_process_list_that_cannot_be_read_keeps_everything(self):
+        with mock.patch.object(clean, "clean_run", return_value=(1, "")), self.assertRaisesRegex(clean.ReapRefused, "probe-failed:ps"):
+            clean.clean_npm_gate("npm")
+
+    def test_elapsed_times(self):
+        for text, seconds in (("00:07", 7), ("12:01", 721), ("02:00:00", 7200), ("3-01:00:00", 262800), ("?", 0)):
+            self.assertEqual(clean.clean_ps_age(text), seconds, text)
+
+
+REAL_TOOLS = clean.CLEAN_TOOLS   # before a fixture empties it
+
+
+class UnsizedToolCache(Home):
+    def setUp(self):
+        super().setUp()
+        self.cache = self.home / "uv-cache"
+        self.put(self.cache, "blob", b"x" * 8192)
+        self.runs = self.home / "runs"
+        self.tool = self.home / "fake-uv"
+        self.tool.write_text(f"#!/bin/sh\necho \"$@\" >> '{self.runs}'\n")
+        self.tool.chmod(0o755)
+        spec = {"name": "uv", "argv": [str(self.tool), "prune"], "argvLarge": [str(self.tool), "wipe"], "largeBytes": 1, "minBytes": 1 << 30,
+                "busy": ("fake-busy",), "where": lambda: [str(self.cache)]}
+        for patch in (mock.patch.object(clean, "CLEAN_TOOLS", (spec,)), mock.patch.object(clean, "clean_running", return_value=set()),
+                      mock.patch.object(clean, "reap_metadata_size", return_value={"bytes": 4096, "complete": False, "reason": "size-time-limit"})):
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def one(self) -> dict:
+        return next(i for i in self.cli("clean", "--only", "uv", "--no-report")["items"] if i["name"] == "uv")
+
+    def test_a_cache_too_large_to_size_gets_the_routine_cleaner_and_not_every_pass(self):
+        self.assertEqual(self.one().get("outcome"), "cleaned")
+        self.assertEqual(self.runs.read_text().splitlines(), ["prune"])   # never the full cleaner on a size nobody knows
+        self.assertEqual(self.one().get("keep"), "pruned-within-6h:size-unknown")
+        with mock.patch.object(clean, "now", lambda: time.time() + 7 * HOUR):
+            self.assertEqual(self.one().get("outcome"), "cleaned")
+
+    def test_an_unreadable_cache_is_still_kept(self):
+        with mock.patch.object(clean, "reap_metadata_size", return_value={"bytes": 0, "complete": False, "reason": "size-error:PermissionError"}):
+            self.assertRegex(self.one().get("keep", ""), "^unreadable:")
+        self.assertFalse(self.runs.exists())
+
+
+class OverflowCursor(Home):
+    def setUp(self):
+        super().setUp()
+        self.top = self.tmp / "overflow"
+        for name in ("a", "b", "c"):
+            self.put(self.top, f"{name}/package.json", b"{}")
+            self.put(self.top, f"{name}/node_modules/x.js", b"x")
+        self.visits = []
+
+    def one_pass(self, folders: int | None, save: bool = True):
+        """One pass whose walk runs out of time after `folders` folders."""
+        self.visits, errors = [], []
+        real = clean.clean_scan
+        def scan(path, label, found_errors):
+            self.visits.append(os.path.relpath(path, self.top))
+            return real(path, label, found_errors)
+        def clock():
+            return 0.0 if folders is None or len(self.visits) < folders else 10.0 ** 6
+        clean.CLEAN_MEMO.data = {"dry-run": not save}
+        settings = {"coordinatorJobCommand": ["true"], "coordinatorRoots": [], "releaseScratchRoots": []}
+        try:
+            with mock.patch.object(clean, "clean_scan", scan), mock.patch.object(clean.time, "monotonic", clock), \
+                    mock.patch.object(clean, "reap_overflow_home", return_value=str(self.top)), \
+                    mock.patch.object(clean, "CLEAN_REGEN_SECONDS", -1 if folders == 0 else 60):
+                rungs = []
+                for _ in range(2):   # two rungs of the same pass
+                    found = []
+                    clean.clean_overflow_entries(errors, settings, lambda name, path, root, **extra: found.append(path))
+                    rungs.append(sorted(os.path.relpath(path, self.top) for path in found))
+        finally:
+            clean.CLEAN_MEMO.data = None
+        self.assertEqual(rungs[0], rungs[1], "every rung of a pass judges the same folders")
+        self.assertEqual(len(self.visits), len(set(self.visits)), "and one walk found them")
+        return rungs[0], errors
+
+    def test_the_next_pass_goes_on_where_this_one_stopped(self):
+        self.assertEqual(self.one_pass(2), (["a/node_modules"], []))
+        self.assertEqual(self.one_pass(2), (["b/node_modules"], []))
+        self.assertEqual(self.one_pass(2), (["c/node_modules"], []))
+        self.assertEqual(self.one_pass(None), (["a/node_modules", "b/node_modules", "c/node_modules"], []))   # and then from the top again
+
+    def test_a_dry_run_moves_nothing_on_and_says_that_it_saw_a_part(self):
+        found, errors = self.one_pass(2, save=False)
+        self.assertEqual(found, ["a/node_modules"])
+        self.assertIn("discovery-incomplete", errors[0]["error"])
+        self.assertEqual(self.one_pass(2)[0], ["a/node_modules"])
+
+    def test_a_walk_that_gets_nowhere_is_an_error(self):
+        self.assertIn("discovery-incomplete", self.one_pass(0)[1][0]["error"])
+
+    def test_a_cursor_that_is_damaged_starts_from_the_top(self):
+        for value in ("nonsense", json.dumps({"top": str(self.top), "at": [7]}), json.dumps({"top": "/elsewhere", "at": ["c"]})):
+            with clean.db() as conn:
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (clean.CLEAN_REGEN_CURSOR, value))
+            self.assertEqual(len(self.one_pass(None)[0]), 3, value)
+
+
+class BoundedSweeps(Home):
+    config_extra = {"scratchRoot": "~/.cache/agent-scratch"}
+
+    def sweep(self, seconds_each: float) -> tuple[list, dict]:
+        clock, seen = [0.0], []
+        def worktree(root, mode, ctx):
+            seen.append(os.path.basename(root))
+            clock[0] += seconds_each
+            return {"path": root, "outcome": "refused", "reason": "busy", "class": "scratch-worktree", "bytes": None}
+        with mock.patch.object(core, "reap_scratch_worktree_roots", return_value=(["/s/a", "/s/b", "/s/c"], [])), \
+                mock.patch.object(core, "reap_scratch_regen_items", return_value=([], [])), \
+                mock.patch.object(core, "reap_scratch_pressure_on", return_value=True), \
+                mock.patch.object(core, "disk_state", return_value={"usedPercent": 95}), \
+                mock.patch.object(core, "reap_scratch_worktree", worktree), \
+                mock.patch.object(core.time, "monotonic", lambda: clock[0]):
+            return seen, core.reap_scratch_regen(False)
+
+    def test_the_scratch_sweep_stops_at_its_budget_and_goes_on_next_time(self):
+        first, out = self.sweep(400)
+        self.assertEqual((first, out.get("waiting")), (["a", "b"], 1))
+        second, out = self.sweep(1)
+        self.assertEqual(second, ["c", "a", "b"])
+        self.assertNotIn("waiting", out)
+        self.assertEqual(self.sweep(1)[0], ["a", "b", "c"])
+
+    def climb(self, seconds_each: float, used: int = 95, policy: dict | None = None) -> tuple[list, dict]:
+        clock, seen = [0.0], []
+        def plan(names, deep, errors, skipped, days, hours, rung):
+            seen.append(rung["name"])
+            clock[0] += seconds_each
+            return []
+        disk = {"path": str(self.tmp), "usedBytes": used * 10 ** 9, "freeBytes": (100 - used) * 10 ** 9, "usedPercent": used}
+        with mock.patch.object(clean, "clean_plan", plan), mock.patch.object(clean, "disk_state", lambda: disk), \
+                mock.patch.object(clean, "clean_job_sweep", return_value={"jobs": 0, "items": 0, "candidateBytes": 0, "incomplete": None, "candidatePaths": {},
+                                                                           "errors": [], "kept": {}, "done": 0, "removedBytes": 0}), \
+                mock.patch.object(clean, "clean_dedupe", return_value=None), mock.patch.object(clean, "clean_compress", return_value=None), \
+                mock.patch.object(clean.time, "monotonic", lambda: clock[0]):
+            out = clean.clean_pass(False, only=["project-dependencies"], report=False,
+                                   policy={"cleanAtPercent": 80, "cleanToPercent": 60, **({"_ladderSeconds": 1200} if policy is None else policy)})
+        return seen, out
+
+    def test_the_automatic_ladder_stops_at_its_budget_and_goes_on_with_the_next_rung(self):
+        rungs = list(clean.CLEAN_RUNGS)
+        first, out = self.climb(700)
+        self.assertEqual((first, out["nextRung"]), (rungs[:2], rungs[2]))
+        second, out = self.climb(1)
+        self.assertEqual(second, rungs[2:])
+        self.assertNotIn("nextRung", out)
+        self.assertEqual(self.climb(1)[0], rungs)
+
+    def test_a_goal_that_is_met_never_begins_above_the_routine_rules(self):
+        self.climb(700)
+        self.assertEqual(self.climb(1, used=50)[0], [clean.CLEAN_RUNGS[0]])
+
+    def test_a_pass_someone_asked_for_climbs_the_whole_ladder(self):
+        self.climb(700)
+        self.assertEqual(self.climb(700, policy={})[0], list(clean.CLEAN_RUNGS))
+
+
+if __name__ == "__main__":
+    unittest.main()

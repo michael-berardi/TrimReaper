@@ -9609,6 +9609,8 @@ def reap_release_items(candidate: dict) -> list[dict]:
 REAP_SCRATCH_CHECKOUT_DEPTH = 8
 REAP_SCRATCH_CHECKOUT_ENTRIES = 300000
 REAP_SCRATCH_CHECKOUT_SECONDS = 30
+REAP_SCRATCH_SWEEP_SECONDS = 600          # one sweep of the checkouts: no new folder is begun after this, and the next sweep goes on from there
+REAP_SCRATCH_SWEEP_CURSOR = "reap:scratch-sweep-next-v1"   # the folder the next sweep begins with: an order, never a permission
 
 
 def reap_scratch_pressure_on(policy: dict | None = None) -> bool:
@@ -9897,6 +9899,28 @@ def reap_scratch_worktree(root: str, mode: str = "delete", ctx: dict | None = No
     return result
 
 
+def reap_scratch_sweep_order(queue: list[tuple]) -> list[tuple]:
+    """The queue, begun at the folder the last sweep stopped before. A folder that is gone, or no cursor: from the first one."""
+    try:
+        with db() as conn:
+            stored = row(conn, "SELECT value FROM meta WHERE key=?", (REAP_SCRATCH_SWEEP_CURSOR,))
+    except (sqlite3.Error, OSError, HostError):
+        return queue
+    at = next((index for index, entry in enumerate(queue) if stored and entry[0] == stored["value"]), 0)
+    return queue[at:] + queue[:at]
+
+
+def reap_scratch_sweep_save(key: str | None, notes: list) -> None:
+    try:
+        with db() as conn:
+            if key is None:
+                conn.execute("DELETE FROM meta WHERE key=?", (REAP_SCRATCH_SWEEP_CURSOR,))
+            else:
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (REAP_SCRATCH_SWEEP_CURSOR, key))
+    except (sqlite3.Error, OSError, HostError) as error:
+        notes.append("sweep cursor not saved: " + error.__class__.__name__)
+
+
 def reap_scratch_regen(dry_run: bool) -> dict:
     """`reap --scratchRegen [--dryRun]` and the detached clean pass: at the disk-pressure threshold, merged worktrees and then regenerable dirs of
     clean pushed checkouts under agent scratch, largest effort last, until the disk is back under cleanToPercent. Below the threshold nothing
@@ -9914,22 +9938,34 @@ def reap_scratch_regen(dry_run: bool) -> dict:
         used = disk.get("usedPercent") if isinstance(disk, dict) else None
         return isinstance(used, (int, float)) and type(low) is int and used <= low
 
+    waiting = {"left": 0, "next": None}
+
     def run() -> tuple[list[dict], list[str], str | None]:
+        """Worktrees, then regenerable dirs, begun where the last sweep ran out of time. 2026-12-22: every folder may take minutes to prove
+        and nothing bounded their sum, so one sweep held the tick (and the cleanup role) for over half an hour."""
         done, notes, stopped = [], [], None
         roots, walk_notes = reap_scratch_worktree_roots()
         notes.extend(walk_notes)
-        for root in roots:
-            if mode == "delete" and goal_met():
-                break
-            result = reap_scratch_worktree(root, mode, ctx)
-            done.append(result)
-            if result.get("stopped"):
-                return done, notes, f"{result['stopped']} ({os.path.basename(root)})"
         items, item_notes = reap_scratch_regen_items()
         notes.extend(item_notes)
-        for item in items:
+        queue = [("worktree:" + root, None, root) for root in roots] + [("regen:" + item["path"], item, None) for item in items]
+        if mode == "delete":
+            queue = reap_scratch_sweep_order(queue)
+        deadline = time.monotonic() + REAP_SCRATCH_SWEEP_SECONDS
+        for index, (key, item, root) in enumerate(queue):
             if mode == "delete" and goal_met():
                 break
+            if mode == "delete" and index and time.monotonic() >= deadline:
+                waiting.update(left=len(queue) - index, next=key)
+                break
+            if item is None:
+                result = reap_scratch_worktree(root, mode, ctx)
+                done.append(result)
+                if result.get("stopped"):
+                    return done, notes, f"{result['stopped']} ({os.path.basename(root)})"
+                continue
+            if not os.path.lexists(item["path"]):   # it went with its worktree a moment ago
+                continue
             more, stopped = reap_sweep([item], mode, ctx)
             done.extend(more)
             if stopped:
@@ -9938,9 +9974,11 @@ def reap_scratch_regen(dry_run: bool) -> dict:
     if mode == "delete":
         with reap_cleanup_owner("scratch-regen"):
             done, notes, stopped = run()
+            reap_scratch_sweep_save(waiting["next"], notes)
     else:
         done, notes, stopped = run()
-    out = {"items": done, "pressure": pressure, "notes": notes, **({"stopped": stopped} if stopped else {})}
+    out = {"items": done, "pressure": pressure, "notes": notes, **({"stopped": stopped} if stopped else {}),
+           **({"waiting": waiting["left"]} if waiting["left"] else {})}
     out.update(reap_summarize(done, ctx))
     return out
 

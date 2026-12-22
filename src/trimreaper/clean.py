@@ -152,7 +152,7 @@ def clean_cargo_roots() -> list[str]:
 # A tool cache is cleaned by its own tool. `busy`: process names that keep it as it is. `deep` runs only when asked for. `minBytes`: a
 # cache this small is left alone (each pass ran brew/go/yarn/pnpm/pip cleaners ~50 times a day for ~0 bytes; 2026-12-02).
 CLEAN_TOOLS = (
-    {"name": "npm", "argv": ["npm", "cache", "clean", "--force"], "busy": ("npm", "npx"), "where": clean_env_dir("npm_config_cache", ".npm", "_cacache"),
+    {"name": "npm", "argv": ["npm", "cache", "clean", "--force"], "busy": (), "gate": "npm", "where": clean_env_dir("npm_config_cache", ".npm", "_cacache"),
      "minBytes": 256 << 20},
     {"name": "pnpm", "argv": ["pnpm", "store", "prune"], "busy": ("pnpm",), "where": clean_asked("pnpm", "store", "path"), "minBytes": 256 << 20},
     {"name": "yarn", "argv": ["yarn", "cache", "clean"], "busy": ("yarn",), "where": clean_asked("yarn", "cache", "dir"), "ready": clean_yarn_classic,
@@ -202,6 +202,9 @@ CLEAN_NAMES = tuple(t["name"] for t in CLEAN_TOOLS) + tuple(f["name"] for f in C
 # after a verified archive of it (bundles for commits, a hashed tar for files).
 CLEAN_RUNGS = ("routine", "idle-repositories", "worktrees-and-finished-jobs", "pinned-folders", "unmarked-retention", "archive-then-remove")
 CLEAN_STEADY = "steady"
+CLEAN_LADDER_SECONDS = 1200                    # an automatic pass begins no further rung after this; the next one goes on with that rung
+CLEAN_LADDER_CURSOR = "clean:ladder-next-v1"   # {"rung", "at"}: where to go on, never a permission; older than CLEAN_LADDER_CURSOR_HOURS it is ignored
+CLEAN_LADDER_CURSOR_HOURS = 6
 CLEAN_STEADY_NAMES = ("rust-build-output", "project-dependencies", "finished-jobs", "dedupe-clones", "compress-logs", "tagged-caches", "overflow-retention")   # the quiet pass takes nothing else
 CLEAN_POLICY = {"cleanEscalate": True, "cleanEscalateRepoHours": 2, "cleanEscalateWorktreeHours": 24, "cleanEscalateJobHours": 24,
                 "cleanEscalatePinnedHours": 24, "cleanSteadyHours": 6, "cleanSteadyRepoDays": 3, "cleanSteadyJobHours": 48,
@@ -216,6 +219,7 @@ CLEAN_REFUSED_SECONDS = 86400    # a removal the filesystem refused is not retri
 CLEAN_REFUSED_PREFIX = "clean:refused:"
 CLEAN_TOOL_PRUNE_PREFIX = "clean:tool-prune:"
 CLEAN_TOOL_PRUNE_NOOP_BYTES = 16 << 20      # freeing less than this (and <1% of the cache) counts as ~nothing
+CLEAN_TOOL_UNSIZED_HOURS = 6                # a cache too large to size is pruned at most this often: nothing says whether it grew
 CLEAN_TOOL_PRUNE_GROWTH_BYTES = 256 << 20   # skip re-running a no-op tool prune until the cache grows by at least this much
 CLEAN_REFUSED_CAUSES = ("removal-error:", "removal-stopped:filesystem", "removal-stopped:foreign", "removal-stopped:mountpoint",
                         "filesystem-protected", "foreign-owner", "not-owned-by-user", "mountpoint", "protected-leaf-appeared", "nested-git-appeared")
@@ -378,13 +382,107 @@ def clean_running() -> set:
         if pid == me:
             continue
         for token in command.split()[:4]:  # `bash .../brew.sh`, `ruby -W1 .../brew.rb`, `node .../npm-cli.js`, `python -m pip`
-            if token.startswith("-"):
-                continue
-            name = os.path.basename(token).lower()
-            for suffix in (".js", ".cjs", ".mjs", ".py", ".sh", ".rb"):
-                name = name.removesuffix(suffix)
-            names.add(name.removesuffix("-cli"))
+            if not token.startswith("-"):
+                names.add(clean_program(token))
     return names
+
+
+def clean_program(token: str) -> str:
+    """The program a command-line word names: no folder, no script suffix, no `-cli`."""
+    name = os.path.basename(token).lower()
+    for suffix in (".js", ".cjs", ".mjs", ".py", ".sh", ".rb"):
+        name = name.removesuffix(suffix)
+    return name.removesuffix("-cli")
+
+
+# ---- npm: an install in progress, not a server that npx started ---------------------------------------------------------------------
+# 2026-12-22: the npm cache (2.2 GB) was never cleaned, because any npm or npx process kept it and a server started with npx runs for
+# days. What needs the cache is an install or a fetch, so the command decides: a script runner (`npm run`) reads no cache itself (an install
+# its script starts is a process of its own), and `npx` or `npm exec` is done fetching once it has run a while and started its program.
+# Everything else npm can do, and every command line this cannot read, still counts as an install.
+CLEAN_NPM_RUNNERS = frozenset({"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"})
+CLEAN_NPM_EXEC = frozenset({"exec", "x"})
+CLEAN_NPM_FETCH_SECONDS = 600     # an npx younger than this may still be fetching, whatever it has started
+
+
+def clean_ps_age(text: str) -> float:
+    """Seconds from ps's elapsed time, `[[dd-]hh:]mm:ss`; 0 (just started) when it cannot be read."""
+    match = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", text)
+    if not match:
+        return 0.0
+    days, hours, minutes, seconds = (int(part or 0) for part in match.groups())
+    return float(((days * 24 + hours) * 60 + minutes) * 60 + seconds)
+
+
+def clean_ps_rows() -> list[tuple[str, str, float, str]]:
+    """(pid, parent, age in seconds, command line) of every process but this one, read fresh."""
+    code, out = clean_run(["ps", "-axww", "-o", "pid=,ppid=,etime=,command="], 30)
+    if code != 0 or not out.strip():
+        raise ReapRefused(f"probe-failed:ps:{code}")
+    rows, me = [], str(os.getpid())
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) == 4 and parts[0] != me:
+            rows.append((parts[0], parts[1], clean_ps_age(parts[2]), parts[3]))
+    return rows
+
+
+def clean_npm_command(command: str) -> str | None:
+    """None when the command line runs no npm; else its npm command (`install`, `run`, ...), `exec` for npx, `unknown` when none is named."""
+    words = command.split()
+    for index, word in enumerate(words[:4]):
+        program = "" if word.startswith("-") else clean_program(word)
+        if program == "npx":
+            return "exec"
+        if program == "npm":
+            named = next((w.lower() for w in words[index + 1:] if not w.startswith("-")), "unknown")
+            return "exec" if named in CLEAN_NPM_EXEC else named
+    return None
+
+
+def clean_npm_gate(kind: str) -> None:
+    """ReapRefused while an npm install or fetch is, or may be, in progress. `npx` (the folders npx runs programs from) also needs every
+    running npx to show where its program runs from: a program that hides its path could be running from the folder being judged."""
+    rows = clean_ps_rows()
+    children: dict[str, list] = {}
+    for row_ in rows:
+        children.setdefault(row_[1], []).append(row_)
+    for pid, _, age, command in rows:
+        named = clean_npm_command(command)
+        if named is None or named in CLEAN_NPM_RUNNERS:
+            continue
+        if named != "exec":
+            raise ReapRefused(f"in-use:npm-{re.sub(r'[^a-z0-9-]', '', named)[:24] or 'unknown'}:pid {pid}")
+        started, below, seen = children.get(pid, []), [], {pid}
+        if not started or age < CLEAN_NPM_FETCH_SECONDS:
+            raise ReapRefused(f"in-use:npx-may-be-fetching:pid {pid}")
+        if kind != "npx":
+            continue
+        pending = list(started)
+        while pending:
+            child = pending.pop()
+            if child[0] not in seen:
+                seen.add(child[0])
+                below.append(child[3])
+                pending.extend(children.get(child[0], []))
+        if not any("/node_modules/" in text or "/_npx/" in text for text in below):
+            raise ReapRefused(f"in-use:npx-program-unknown:pid {pid}")
+
+
+def clean_tool_gate(entry: dict) -> str | None:
+    """Why a tool whose spec names a `gate` may not clean now: an install in progress, or a file of its cache open in any process. Always a
+    fresh look. An install does not hold every cache file open, so neither answer stands in for the other."""
+    gate = (entry.get("spec") or {}).get("gate")
+    if not gate:
+        return None
+    try:
+        clean_npm_gate(gate)
+        table = reap_process_table()
+        for path in dict.fromkeys([*(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]):
+            reap_holders(reap_canon(path), reap_canon(path), table)
+    except ReapRefused as refusal:
+        return str(refusal)
+    return None
 
 
 # ---- agent worktrees ------------------------------------------------------------------------------------------------
@@ -508,8 +606,9 @@ def clean_worktree_gitdir(repo: str, path: str) -> str | None:
     return None
 
 
-CLEAN_IDLE_WALK_ENTRIES = 50000   # entries one idle walk may stat
-CLEAN_IDLE_WALK_SECONDS = 5.0     # wall clock one idle walk may spend
+CLEAN_IDLE_WALK_ENTRIES = 200000  # entries one idle walk may stat
+CLEAN_IDLE_PASS_SECONDS = 300.0   # wall clock the planning walks of one pass may spend together at their full budget
+CLEAN_IDLE_SPENT_SECONDS = 1.0    # what each further planning walk may take after that: a small folder is still proved, a large one is kept
 CLEAN_IDLE_SKIP = {".git", "target", "dist", "build", ".venv", "venv", "__pycache__", ".cache", ".pytest_cache", ".ruff_cache",
                    ".mypy_cache", "coverage", "gen"}
 CLEAN_REFLOG_LINE = re.compile(r"^[0-9a-f]{40,64} [0-9a-f]{40,64} [^\t]*> (\d{1,12}) [+-]\d{4}(?:\t.*)?$")
@@ -544,6 +643,16 @@ def clean_reflog_last(path: str) -> float | None:
     return float(stamp) if 0 < stamp <= now() + 86400 else None
 
 
+def clean_idle_walk_seconds(fresh: bool = False) -> float:
+    """What one idle walk may take: the policy's agentScratchIdleMaxSeconds, read like the scratch idle proof reads it (a value that
+    cannot be read is no time at all, so the folder is kept). 2026-12-22: a fixed 5 seconds kept the output of large repositories for good,
+    whatever the policy said. The planning walks of one pass share CLEAN_IDLE_PASS_SECONDS; the removal's own last look (`fresh`) does not."""
+    seconds = float(reap_scratch_idle_budget()["seconds"])
+    if not fresh and (clean_memo_get("idle-walk-spent") or 0.0) >= CLEAN_IDLE_PASS_SECONDS:
+        return min(seconds, CLEAN_IDLE_SPENT_SECONDS)
+    return seconds
+
+
 def clean_newest_change(path: str, gitdir: str | None, fresh: bool = False) -> float:
     """When someone last worked here: the newest of the HEAD file, the HEAD reflog's last entry and the later of mtime and
     ctime of every working-tree file and folder (ctime: a copy that preserves mtimes still counts as a change).
@@ -560,11 +669,15 @@ def clean_newest_change(path: str, gitdir: str | None, fresh: bool = False) -> f
         if cached[2]:
             raise CLEAN_IDLE_UNPROVED(cached[2])
         return cached[1]
+    started = time.monotonic()
     try:
-        newest = clean_newest_change_walk(path, gitdir)
+        newest = clean_newest_change_walk(path, gitdir, clean_idle_walk_seconds(fresh))
     except CLEAN_IDLE_UNPROVED as unproved:
         CLEAN_IDLE_CACHE[key] = (time.monotonic(), None, str(unproved))
         raise
+    finally:
+        if not fresh:
+            clean_memo_put("idle-walk-spent", (clean_memo_get("idle-walk-spent") or 0.0) + time.monotonic() - started)
     CLEAN_IDLE_CACHE[key] = (time.monotonic(), newest, None)
     return newest
 
@@ -577,7 +690,9 @@ CLEAN_INSTALL_MARKERS = ("node_modules/.package-lock.json", "node_modules/.modul
 CLEAN_GIT_ACTIVITY = ("ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "REBASE_HEAD", "COMMIT_EDITMSG")
 
 
-def clean_newest_change_walk(path: str, gitdir: str | None) -> float:
+def clean_newest_change_walk(path: str, gitdir: str | None, seconds: float) -> float:
+    if seconds <= 0:
+        raise CLEAN_IDLE_UNPROVED("idle-budget-time-exceeded:0s")
     stamps = []
     for marker in CLEAN_INSTALL_MARKERS:
         try:
@@ -597,7 +712,7 @@ def clean_newest_change_walk(path: str, gitdir: str | None) -> float:
         root = os.lstat(path)
     except OSError:
         raise CLEAN_IDLE_UNPROVED("idle-unreadable")
-    deadline = time.monotonic() + CLEAN_IDLE_WALK_SECONDS
+    deadline = time.monotonic() + seconds
     seen, stack = 0, [path]
     while stack:
         current = stack.pop()
@@ -610,7 +725,7 @@ def clean_newest_change_walk(path: str, gitdir: str | None) -> float:
                     if seen > CLEAN_IDLE_WALK_ENTRIES:
                         raise CLEAN_IDLE_UNPROVED(f"idle-budget-exceeded:{CLEAN_IDLE_WALK_ENTRIES}-entries")
                     if not seen % 256 and time.monotonic() > deadline:
-                        raise CLEAN_IDLE_UNPROVED(f"idle-budget-time-exceeded:{CLEAN_IDLE_WALK_SECONDS:g}s")
+                        raise CLEAN_IDLE_UNPROVED(f"idle-budget-time-exceeded:{seconds:g}s")
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -1180,11 +1295,11 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "typescript", "busy": ("tsc", "tsserver", "node"), "paths": ((".cache", "typescript"), ("Library", "Caches", "typescript"))},
     {"tool": "claude-cli", "busy": ("claude",), "paths": (("Library", "Caches", "claude-cli-nodejs"),)},
     {"tool": "codex-cache", "busy": ("codex",), "paths": ((".codex", "cache"), (".codex", ".tmp"))},
-    {"tool": "npm-npx", "busy": ("npm", "npx"), "paths": ((".npm", "_npx"),)},
+    {"tool": "npm-npx", "busy": (), "gate": "npx", "paths": ((".npm", "_npx"),)},
     {"tool": "gemini-updates", "busy": ("gemini",), "paths": (("Library", "Caches", "com.google.GeminiMacOS", "Updates"),)},
     {"tool": "codex-sparkle", "busy": ("codex",), "paths": (("Library", "Caches", "com.openai.codex", "org.sparkle-project.Sparkle"),)},
     {"tool": "splash-prefix-cache", "busy": ("splash",), "paths": (("Library", "Caches", "Splash", "prefix-cache"),)},
-    {"tool": "carl-npm-cache", "busy": ("npm", "npx"), "paths": ((".carl", "spill", "cache", "npm"),)},
+    {"tool": "carl-npm-cache", "busy": (), "gate": "npm", "paths": ((".carl", "spill", "cache", "npm"),)},
     {"tool": "clack-cas", "busy": ("clack", "clackc"), "paths": ((".cache", "clack"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
@@ -2217,6 +2332,8 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
         busy = sorted(set(entry.get("busy") or ()) & clean_running())
         if busy:
             raise ReapRefused("in-use:" + ",".join(busy))
+        if entry.get("gate"):
+            clean_once(("npm-gate", entry["gate"]), lambda: clean_npm_gate(entry["gate"]), table is None)
         clean_stale_tree(path, entry.get("idleHours", CLEAN_DEV_CACHE_IDLE_HOURS), fresh=table is None)
         clean_once(("folder", path), lambda: clean_folder_gates(path), table is None)
     elif kind == "agent-leftovers":
@@ -2430,7 +2547,8 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                     continue
                 for child in sorted(clean_scan(cache_root, "dev-tool-caches", errors), key=lambda c: c.name):
                     if not reap_protected(child.name) and clean_directory(child, "dev-tool-caches", errors):
-                        add("dev-tool-caches", child.path, cache_root, tool=spec["tool"], busy=spec["busy"], idleHours=dev_hours)
+                        add("dev-tool-caches", child.path, cache_root, tool=spec["tool"], busy=spec["busy"], idleHours=dev_hours,
+                            **({"gate": spec["gate"]} if spec.get("gate") else {}))
     if "darwin-user-caches" in only:
         darwin_root = clean_darwin_cache_dir()
         if darwin_root:
@@ -3161,23 +3279,26 @@ def clean_regen_shipped(path: str, root: str | None = None) -> str | None:
     return None
 
 
-def clean_regen_find(top: str, errors: list) -> list[tuple[str, str]]:
+def clean_regen_walk(top: str, errors: list, start: tuple = ()) -> tuple[list[tuple[str, str]], tuple | None]:
     """(path, kind) of every regenerable folder below `top`, names only, never entering one, a repository's .git, a protected name, a
-    vendored copy, a shipped bundle's Contents tree or a link. Bounded by entries and time; a bound hit is named in `errors` and what
-    was found stays."""
+    vendored copy, a shipped bundle's Contents tree or a link; and where the walk stopped, None when it reached the end. Folders are visited
+    in name order, so a walk that starts at `start` (the parts below `top` where an earlier one stopped) skips exactly what that one visited.
+    Bounded by entries and time."""
     found, count, deadline = [], 0, time.monotonic() + CLEAN_REGEN_SECONDS
-    stack = [(top, 0)]
+    stack = [((), top)]
     while stack:
-        folder, depth = stack.pop()
-        if depth > REAP_MAX_DEPTH:
+        parts, folder = stack.pop()
+        if len(parts) > REAP_MAX_DEPTH:
             continue
+        if count > CLEAN_REGEN_ENTRIES or time.monotonic() > deadline:
+            return found, parts
         entries = clean_scan(folder, "regenerable-output", errors)
         count += len(entries)
-        if count > CLEAN_REGEN_ENTRIES or time.monotonic() > deadline:
-            errors.append({"clean": "regenerable-output", "error": f"discovery-incomplete: {clean_tilde(top)}"})
-            break
-        for entry in entries:
-            name = entry.name
+        below = []
+        for entry in sorted(entries, key=lambda e: e.name):
+            name, at = entry.name, (*parts, entry.name)
+            if at < start[:len(at)]:   # an earlier walk was here
+                continue
             if reap_protected(name) or reap_is_git(name) or clean_shipped_part(name) \
                     or entry.is_symlink() or not clean_directory(entry, "regenerable-output", errors):
                 continue
@@ -3186,7 +3307,53 @@ def clean_regen_find(top: str, errors: list) -> list[tuple[str, str]]:
             elif name in CLEAN_REGEN_NAMES:
                 found.append((entry.path, name))
             else:
-                stack.append((entry.path, depth + 1))
+                below.append((at, entry.path))
+        stack.extend(reversed(below))
+    return found, None
+
+
+def clean_regen_find(top: str, errors: list) -> list[tuple[str, str]]:
+    """clean_regen_walk from the start; a bound hit is named in `errors` and what was found stays."""
+    found, stopped = clean_regen_walk(top, errors)
+    if stopped is not None:
+        errors.append({"clean": "regenerable-output", "error": f"discovery-incomplete: {clean_tilde(top)}"})
+    return found
+
+
+CLEAN_REGEN_CURSOR = "clean:overflow-next-v1"   # where the last walk of the overflow volume stopped: a hint for where to look, never a permission
+
+
+def clean_overflow_find(overflow: str, errors: list, save: bool) -> list[tuple[str, str]]:
+    """The regenerable folders on the overflow volume, one bounded walk per pass (every rung judges the same list). A walk that runs out
+    goes on from there in the next pass. 2026-12-22: each walk began at the top and stopped after the same 60 seconds, so whatever sorted
+    later was never looked at, and one pass repeated that walk for every rung. Every folder found still passes all of its own gates."""
+    known = clean_memo_get("overflow-found")
+    if known is not None:
+        return known
+    start: tuple = ()
+    try:
+        with db() as conn:
+            stored = row(conn, "SELECT value FROM meta WHERE key=?", (CLEAN_REGEN_CURSOR,))
+        hint = json.loads(stored["value"]) if stored else None
+        if isinstance(hint, dict) and hint.get("top") == overflow and isinstance(hint.get("at"), list) \
+                and len(hint["at"]) <= REAP_MAX_DEPTH + 1 and all(isinstance(part, str) for part in hint["at"]):
+            start = tuple(hint["at"])
+    except (ValueError, TypeError, RecursionError, sqlite3.Error, OSError, HostError):
+        start = ()
+    found, stopped = clean_regen_walk(overflow, errors, start)
+    if stopped is not None and (not save or stopped <= start):   # a dry run keeps no place to go on from; not one folder further is an error too
+        errors.append({"clean": "regenerable-output", "error": f"discovery-incomplete: {clean_tilde(overflow)}"})
+    clean_memo_put("overflow-found", found)
+    if save and (stopped is not None or start):
+        try:
+            with db() as conn:
+                if stopped is None:
+                    conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_REGEN_CURSOR,))
+                else:
+                    conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                                 (CLEAN_REGEN_CURSOR, json.dumps({"top": overflow, "at": list(stopped)})))
+        except (sqlite3.Error, OSError, HostError) as error:
+            errors.append({"clean": "regenerable-output", "error": f"discovery-cursor-write: {error}"})
     return found
 
 
@@ -3312,7 +3479,7 @@ def clean_overflow_entries(errors: list, settings: dict, add) -> None:
     # Planning asks the job list once, like coordinator-outputs; only a miss and the fresh pre-removal check ask per job
     # (156 per-job status calls cost ~55 s of one pass on 2026-12-02).
     list_cmd = list(settings["coordinatorJobListCommand"]) if settings.get("coordinatorJobListCommand") else None
-    for path, kind in clean_regen_find(overflow, errors):
+    for path, kind in clean_overflow_find(overflow, errors, save=not clean_memo_get("dry-run")):
         jobs = reap_job_ids(*Path(os.path.relpath(path, overflow)).parts)
         add("overflow-retention", path, os.path.dirname(path), regen=kind, idleHours=CLEAN_COORD_QUIET_HOURS, jobs=jobs,
             command=list(settings["coordinatorJobCommand"]), listCommand=list_cmd)
@@ -3429,10 +3596,20 @@ def clean_remember_tool_prune(entry: dict, before_bytes: int, after_bytes: int, 
         pass
 
 
+def clean_remember_unsized_prune(entry: dict) -> None:
+    """Remember when a cache whose size could not be finished was pruned, so the next passes do not prune it again at once."""
+    try:
+        with db() as conn:
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (clean_tool_prune_key(entry["name"]), json.dumps(
+                {"at": now(), "unsized": True, "command": entry.get("command")})))
+    except (sqlite3.Error, OSError, HostError):
+        pass
+
+
 def clean_apply_tool_prune_skips(entries: list[dict]) -> None:
-    """Skip a tool-cache prune whose last pass freed ~nothing until the cache has grown by at least CLEAN_TOOL_PRUNE_GROWTH_BYTES."""
-    candidates = [e for e in entries if e.get("kind") == "tool-cache" and "keep" not in e
-                  and e.get("sizeComplete", True) and (e.get("paths") or e.get("sizePaths"))]
+    """Skip a tool-cache prune whose last pass freed ~nothing until the cache has grown by at least CLEAN_TOOL_PRUNE_GROWTH_BYTES, and one
+    whose cache is too large to size for CLEAN_TOOL_UNSIZED_HOURS."""
+    candidates = [e for e in entries if e.get("kind") == "tool-cache" and "keep" not in e and (e.get("paths") or e.get("sizePaths"))]
     if not candidates:
         return
     try:
@@ -3449,6 +3626,11 @@ def clean_apply_tool_prune_skips(entries: list[dict]) -> None:
     for entry in candidates:
         value = known.get(clean_tool_prune_key(entry["name"]))
         if not isinstance(value, dict) or value.get("command") != entry.get("command"):
+            continue
+        if not entry.get("sizeComplete", True):
+            at = value.get("at")
+            if value.get("unsized") and isinstance(at, (int, float)) and now() - at < CLEAN_TOOL_UNSIZED_HOURS * 3600:
+                entry["keep"] = f"pruned-within-{CLEAN_TOOL_UNSIZED_HOURS}h:size-unknown"
             continue
         last_after = value.get("afterBytes")
         if not isinstance(last_after, (int, float)) or isinstance(last_after, bool):
@@ -3753,7 +3935,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
         if not missing and spec.get("where"):
             entry["paths"] = [p for p in spec["where"]() if os.path.isdir(p)]
         if "keep" not in entry:
-            held = clean_tool_marked(entry)
+            held = clean_tool_marked(entry) or clean_tool_gate(entry)
             if held:
                 entry["keep"] = held
         return entry
@@ -3853,6 +4035,9 @@ def clean_size_all(entries: list[dict], shared: ReapReport | None = None) -> Non
             reason = size.get("reason") or "size-incomplete"
             if reason.startswith("size-error:"):
                 reason = ("missing:" if "FileNotFoundError" in reason else "unreadable:") + reason
+            if entry.get("kind") == "tool-cache" and reason in ("size-time-limit", "size-entry-limit"):
+                entry["sizeReason"] = reason   # the tool decides what goes, not the size: its routine cleaner runs, never the `argvLarge` one
+                continue
             entry.setdefault("keep", reason)
 
 
@@ -3890,7 +4075,7 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
     before_size = clean_measure_paths(paths) if paths else None
     before = clean_free()
     # after the measuring, which can take a while: the tool removes from here on
-    held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None)
+    held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None) or clean_tool_gate(entry)
     if held:
         entry["keep"] = held
         return
@@ -3918,6 +4103,7 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
             clean_remember_tool_prune(entry, before_size[0], after_size[0], reduced)
         else:
             entry["removedBytes"] = 0
+            clean_remember_unsized_prune(entry)
     clean_receipt("result", entry, run_id, outcome=outcome, dfDeltaBytes=entry["dfDeltaBytes"],
                   **({"removedBytes": entry["removedBytes"]} if "removedBytes" in entry else {}),
                   colimaTrim=entry.get("colimaTrim"))
@@ -4615,6 +4801,29 @@ def clean_preview_bytes(entries, job_paths: dict, include_overflow: bool = False
         {path: size for path, size in paths.items() if not any(str(p) in paths for p in Path(path).parents)})
 
 
+def clean_ladder_start(rungs: list) -> int:
+    """The position in `rungs` where the last automatic pass ran out of time, else 0."""
+    try:
+        with db() as conn:
+            stored = row(conn, "SELECT value FROM meta WHERE key=?", (CLEAN_LADDER_CURSOR,))
+        value = json.loads(stored["value"]) if stored else {}
+        fresh = 0 <= now() - float(value["at"]) < CLEAN_LADDER_CURSOR_HOURS * 3600
+        return rungs.index(value["rung"]) if fresh else 0
+    except (KeyError, ValueError, TypeError, AttributeError, sqlite3.Error, OSError, HostError):
+        return 0
+
+
+def clean_ladder_save(rung, errors: list) -> None:
+    try:
+        with db() as conn:
+            if rung is None:
+                conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_LADDER_CURSOR,))
+            else:
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_LADDER_CURSOR, json.dumps({"rung": rung, "at": now()})))
+    except (sqlite3.Error, OSError, HostError) as error:
+        errors.append({"clean": "auto", "error": f"ladder-cursor-write: {error}"})
+
+
 def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, report: bool = True, policy: dict | None = None,
                escalate: bool | None = None, steady: bool = False, *, exact_path: str | None = None) -> dict:
     CLEAN_MEMO.data = {}
@@ -4623,6 +4832,7 @@ def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, repo
             if not only or len(only) != 1 or only[0] not in CLEAN_EXACT_RULES or steady or deep:
                 raise HostError("--exact-path requires a single --only rule: " + ", ".join(CLEAN_EXACT_RULES))
             clean_memo_put("exact-path", (exact_path, clean_exact_identity(exact_path)))
+        clean_memo_put("dry-run", dry_run)
         out = clean_pass_run(dry_run, deep, only, report, policy, escalate, steady)
         if exact_path is not None and not out["items"]:
             raise HostError("exact-path:not-discovered-by-rule")
@@ -4635,7 +4845,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     """Free space until the measured low watermark is reached. The routine rules run first, largest candidate first; when they cannot
     reach the goal the pass climbs the ladder (CLEAN_RUNGS), re-planning with each rung's wider windows, and stops at the first rung that
     reaches it. A dry run plans every rung and removes nothing. `steady` is the quiet pass below the high watermark: it ignores the goal
-    and removes only what is long idle (CLEAN_STEADY_NAMES). The result says what each rung found and freed, what was really removed,
+    and removes only what is long idle (CLEAN_STEADY_NAMES). The policy key `_ladderSeconds` (set by the automatic pass only) bounds the climb: no further rung is begun
+    after it, and the next such pass goes on with that rung. The result says what each rung found and freed, what was really removed,
     the net change of free space and the folders that keep the most bytes, by reason."""
     if only is not None and not only:
         raise HostError("no clean targets named", "omit the target list for all of them: " + ", ".join(CLEAN_NAMES))
@@ -4648,6 +4859,9 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     disk = clean_disk()
     initial = clean_occupancy(disk, low)
     rungs = [CLEAN_STEADY] if steady else clean_ladder(policy, escalate)
+    started, waiting, seconds = time.monotonic(), None, policy.get("_ladderSeconds")
+    if seconds is not None and not steady and initial["goalMet"] is False:   # a goal that is met or unknown never begins above the routine rules
+        rungs = rungs[clean_ladder_start(rungs):]
     tools = {t["name"] for t in CLEAN_TOOLS} | {f["name"] for f in CLEAN_FOLDERS}
     run_id = uuid.uuid4().hex[:12]
     merged, decisions, first_eligible = {}, {}, {}  # reporting only, never inputs to clean_act
@@ -4660,6 +4874,9 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     for position, rung_id in enumerate(rungs):
         if position and not steady and (current["goalMet"] is not False or stopped):
             break  # the goal is reached (or cannot be measured: then nothing is escalated on a guess): the rest of the ladder is not planned
+        if position and seconds is not None and time.monotonic() - started >= seconds:
+            waiting = rung_id
+            break
         rung = clean_emergency(clean_profile(policy, rung_id), policy, current)
         names = chosen if rung["tools"] else {n for n in chosen if n not in tools}
         if steady:
@@ -4683,7 +4900,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             known = sizes.get(clean_entry_key(entry))
             if known and entry["paths"]:
                 entry["paths"], (entry["bytes"], entry["sizeComplete"]) = [], known
-                if not known[1]:
+                if not known[1] and entry.get("kind") != "tool-cache":
                     entry.setdefault("keep", "size-incomplete")
             elif entry["paths"]:
                 to_size.append(entry)
@@ -4712,7 +4929,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             if previous and rung["archive"] and clean_archive_window_reset(previous, entry):
                 continue
             merged[key] = entry
-        report_rung = {"rung": CLEAN_STEADY if steady else position, "name": rung["name"], "candidates": len(found),
+        report_rung = {"rung": rung_id, "name": rung["name"], "candidates": len(found),
                        "candidateBytes": clean_total(found, shared), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
         free_before, rung_paths, rung_other = clean_free(), {}, 0
         sweeps = rung["job"] is not None and "finished-jobs" in chosen
@@ -4799,7 +5016,9 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         removed_total = shared.total(removed_paths) + removed_other
         report_rung["goalMet"] = None if steady else (initial["goalMet"] if dry_run else clean_occupancy(clean_disk(), low)["goalMet"])
         reports.append(report_rung)
-    if not dry_run and not steady and clean_occupancy(clean_disk(), low)["goalMet"] is not True:
+    if seconds is not None and not dry_run and not steady:
+        clean_ladder_save(waiting, errors)
+    if not dry_run and not steady and waiting is None and clean_occupancy(clean_disk(), low)["goalMet"] is not True:
         last_keys = {clean_entry_key(e) for e in last_entries}
         sized = [e for key, e in merged.items() if key in last_keys and key not in sizes and "keep" in e and e.get("sizePaths")
                  and not str(e["keep"]).startswith("job-folder")]
@@ -4850,6 +5069,8 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         out["diskAfter"] = after
     if stopped:
         out["stopped"] = stopped
+    if waiting is not None:
+        out["nextRung"] = CLEAN_RUNGS[waiting] if isinstance(waiting, int) else str(waiting)
     if report:
         out["report"] = clean_inventory()
     return out
@@ -6014,7 +6235,7 @@ def clean_auto(conn, policy: dict, actions: list, errors: list, event=None) -> N
         conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (CLEAN_AUTO_KEY, json.dumps(state)))
     save(disk, False, running=True)
     try:
-        out = clean_pass(False, report=False, policy=policy)
+        out = clean_pass(False, report=False, policy={**policy, "_ladderSeconds": CLEAN_LADDER_SECONDS})
     except (HostError, ReapRefused, OSError) as error:
         save(disk, False, incomplete=True)
         errors.append({"clean": "auto", "error": str(error)})
@@ -6028,7 +6249,7 @@ def clean_auto(conn, policy: dict, actions: list, errors: list, event=None) -> N
                     "goalMet": out["goalMet"], "remainingBytes": out["remainingBytes"],
                     "done": out["summary"]["done"], "freedBytes": freed, "removedBytes": removed or 0,
                     "rungs": [{k: r[k] for k in ("name", "done", "removedBytes", "goalMet")} for r in out.get("rungs", [])],
-                    "topBlockers": out.get("topBlockers", [])[:5]})
+                    "topBlockers": out.get("topBlockers", [])[:5], **({"nextRung": out["nextRung"]} if "nextRung" in out else {})})
     errors.extend(out["errors"])
     clean_compress_report(out, actions, errors)
     clean_swap_report(errors)

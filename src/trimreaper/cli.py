@@ -164,7 +164,8 @@ def cmd_tick(args) -> dict:
     try:
         regen = core.reap_scratch_regen(False)  # only at cleanAtPercent: merged scratch worktrees, then regenerable folders of clean pushed checkouts
         if regen["pressure"] or regen["items"]:
-            actions.append({"kind": "scratch-regenerable", "deleted": regen["deleted"], "reclaimedBytes": regen["reclaimedBytes"]})
+            actions.append({"kind": "scratch-regenerable", "deleted": regen["deleted"], "reclaimedBytes": regen["reclaimedBytes"],
+                            **({"waiting": regen["waiting"]} if regen.get("waiting") else {})})
         if regen.get("stopped"):
             errors.append("scratch-regen: sweep stopped: " + str(regen["stopped"]))
         errors.extend("scratch-regen: " + str(n) for n in regen.get("notes", [])[:5])
