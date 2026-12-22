@@ -387,6 +387,16 @@ def clean_running() -> set:
     return names
 
 
+def clean_running_in(table: dict | None, fresh: bool = False) -> set:
+    """The running programs a check may go by. A plan passes the process snapshot all its checks share, and one look serves it; a removal
+    passes none (or asks for `fresh`) and always looks again. 2026-12-22: one pass ran `ps` 1,316 times, once per folder, for 320 s."""
+    if table is None or fresh:
+        return clean_running()
+    if "programs" not in table:
+        table["programs"] = clean_running()
+    return table["programs"]
+
+
 def clean_program(token: str) -> str:
     """The program a command-line word names: no folder, no script suffix, no `-cli`."""
     name = os.path.basename(token).lower()
@@ -1852,7 +1862,7 @@ def clean_tagged_gates(entry: dict, table: dict | None) -> None:
         raise ReapRefused("outside-root")
     clean_tagged_identity(path, root)
     clean_tagged_live_job(path)
-    busy = sorted(set(CLEAN_RUST_BUSY) & clean_running())
+    busy = sorted(set(CLEAN_RUST_BUSY) & clean_running_in(table))
     if busy:
         raise ReapRefused("in-use:" + ",".join(busy))
     clean_stale_tree(path, hours, fresh=table is None, strict=True)   # cheapest first: a recent change stops the walk at once
@@ -2027,13 +2037,13 @@ def clean_scratch_debris_gates(entry: dict, table: dict | None) -> None:
         raise ReapRefused("idle-unreadable")
 
 
-def clean_rust_busy_gate(entry: dict) -> None:
+def clean_rust_busy_gate(entry: dict, table: dict | None = None) -> None:
     """Routine pass: any running Cargo/rustc keeps every target. From the first rung up (`perTargetLocks`), a compiler running somewhere
     else no longer keeps this one: the target's own Cargo locks (held through removal by the caller, never created) and the open-handle,
     cwd and command-line probe (reap_holders, run last) decide. 2026-11-26: builds in other jobs kept 13-28 GB of idle targets all day."""
     if entry.get("perTargetLocks"):
         return
-    busy = sorted(set(CLEAN_RUST_BUSY) & clean_running())
+    busy = sorted(set(CLEAN_RUST_BUSY) & clean_running_in(table))
     if busy:
         raise ReapRefused("in-use:" + ",".join(busy))
 
@@ -2214,7 +2224,7 @@ def clean_swift_gates(entry: dict, table: dict | None) -> None:
     if leaf.name not in CLEAN_SWIFT_CACHES or leaf.parent.name != "out" or build.name != ".build" \
             or reap_canon(path) != path or not reap_inside(str(build), repo) or not reap_cachedir_tagged(str(build)):
         raise ReapRefused("unproved-swift-build")
-    busy = sorted(set(CLEAN_SWIFT_BUSY) & clean_running())
+    busy = sorted(set(CLEAN_SWIFT_BUSY) & clean_running_in(table))
     if busy:
         raise ReapRefused("in-use:" + ",".join(busy))
     def verify():
@@ -2303,7 +2313,7 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
             if not reap_cachedir_tagged(target) or not clean_tagged_cargo_target(target):
                 raise ReapRefused("not-a-cargo-target")
             clean_tagged_live_job(target)
-            clean_rust_busy_gate(entry)
+            clean_rust_busy_gate(entry, table)
             if table is not None:
                 reap_holders(target, target, table)  # a new holder outranks an archive-only wait in the preview
             clean_stale_tree(path, entry.get("idleHours", CLEAN_POLICY["taggedCacheIdleHours"]), fresh=table is None, strict=True, output=entry)
@@ -2323,13 +2333,13 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
                     raise ReapRefused("release-artifact:" + found)
             if not entry.get("scratchTarget") and "clean" not in (entry.get("proof") or CLEAN_OUTPUT_PROOF) and entry.get("idleHours"):  # a dirty or stashed repo: only an idle one
                 clean_check_repo_idle(entry, entry["idleHours"], table is None)
-            clean_rust_busy_gate(entry)
+            clean_rust_busy_gate(entry, table)
             clean_once(("folder", entry["target"]), lambda: clean_folder_gates(entry["target"]), table is None)
     elif kind in ("dev-tool-caches", "darwin-user-caches"):
         info = os.lstat(path)
         if info.st_uid != os.getuid():
             raise ReapRefused("not-owned-by-user")
-        busy = sorted(set(entry.get("busy") or ()) & clean_running())
+        busy = sorted(set(entry.get("busy") or ()) & clean_running_in(table, is_fresh))
         if busy:
             raise ReapRefused("in-use:" + ",".join(busy))
         if entry.get("gate"):
@@ -3388,7 +3398,7 @@ def clean_regen_gates(path: str, kind: str, table: dict | None, repo: str | None
         found = clean_release_like(path)
         if found:
             raise ReapRefused("release-artifact:" + found)
-        busy = sorted(set(CLEAN_RUST_BUSY) & clean_running())
+        busy = sorted(set(CLEAN_RUST_BUSY) & clean_running_in(table))
         if busy:
             raise ReapRefused("in-use:" + ",".join(busy))
     if repo:

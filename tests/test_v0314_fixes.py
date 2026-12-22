@@ -302,5 +302,51 @@ class BoundedSweeps(Home):
         self.assertEqual(self.climb(700, policy={})[0], list(clean.CLEAN_RUNGS))
 
 
+class OneLookPerPlan(Home):
+    """A plan judges every folder against one look at the running programs; each removal looks again."""
+
+    def caches(self, count: int = 4) -> list[Path]:
+        folders = []
+        for index in range(count):
+            repo = self.clone(f"crate{index}", tracked={"Cargo.toml": "[package]\n", ".gitignore": "target/\n"})
+            self.put(repo / "target", "CACHEDIR.TAG", b"Signature: 8a477f597d28d172789f06886806bc55\n")
+            self.put(repo / "target" / "debug", "deps/lib.rlib", b"r" * 4096)
+            self.age(repo / "target", 30)
+            folders.append(repo / "target" / "debug")
+        return folders
+
+    def entries(self, looks: list) -> list[dict]:
+        def running():
+            looks.append(1)
+            return set()
+        with mock.patch.object(clean, "clean_running", running), mock.patch.object(clean, "clean_repo_idle_hours", lambda repo, fresh: 900.0):
+            return clean.clean_extra_entries({"rust-build-output"}, [])
+
+    def test_a_plan_looks_once_however_many_folders_it_judges(self):
+        folders, looks = self.caches(), []
+        found = {e["path"]: e.get("keep") for e in self.entries(looks)}
+        self.assertEqual(found, {str(core.reap_canon(str(f))): None for f in folders})
+        self.assertEqual(len(looks), 1)
+
+    def test_a_compiler_that_starts_after_the_plan_keeps_every_folder(self):
+        folders, looks = self.caches(2), []
+        answers = iter([set()])   # the plan sees none; every later look sees cargo
+        with mock.patch.object(clean, "clean_running", lambda: (looks.append(1), next(answers, {"cargo"}))[1]), \
+                mock.patch.object(clean, "clean_repo_idle_hours", lambda repo, fresh: 900.0):
+            planned = clean.clean_extra_entries({"rust-build-output"}, [])
+            self.assertEqual([e.get("keep") for e in planned], [None, None])
+            for entry in planned:
+                with self.assertRaisesRegex(core.ReapRefused, "in-use:cargo"):
+                    clean.clean_extra_gates(entry)
+        self.assertEqual(len(looks), 1 + len(folders))
+
+    def test_a_fresh_look_ignores_the_shared_one(self):
+        table = {"files": [], "commands": [], "programs": set()}
+        with mock.patch.object(clean, "clean_running", lambda: {"cargo"}):
+            self.assertEqual(clean.clean_running_in(table), set())
+            self.assertEqual(clean.clean_running_in(table, fresh=True), {"cargo"})
+            self.assertEqual(clean.clean_running_in(None), {"cargo"})
+
+
 if __name__ == "__main__":
     unittest.main()
