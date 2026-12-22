@@ -16,7 +16,7 @@ HOUR = 3600.0
 
 
 def ps(*rows) -> list:
-    """(pid, parent, age in seconds, command line) of the processes a fake `ps` shows."""
+    """(pid, parent, age in seconds, command line) of the processes a fake `ps` shows; a fifth value is the process state."""
     return list(rows)
 
 
@@ -25,10 +25,10 @@ def fake_ps(looks: list):
     def run(argv, *args, **kwargs):
         rows = looks.pop(0) if len(looks) > 1 else looks[0]
         lines = []
-        for pid, parent, age, command in rows:
+        for pid, parent, age, command, *state in rows:
             age = int(age)
             if "etime" in argv[-1]:
-                lines.append(f"{pid} {parent} {age // 86400}-{age % 86400 // 3600:02}:{age % 3600 // 60:02}:{age % 60:02} {command}")
+                lines.append(f"{pid} {parent} {(state or ['S+'])[0]} {age // 86400}-{age % 86400 // 3600:02}:{age % 3600 // 60:02}:{age % 60:02} {command}")
             else:
                 lines.append(f"{pid} {command}")
         return 0, "\n".join(lines) + "\n"
@@ -116,10 +116,27 @@ class NpmInUse(Home):
             self.assertRegex(item.get("keep", ""), r"^in-use:npm-", command)
         self.assertTrue(self.cache.exists())
 
+    def test_what_is_not_certainly_a_runner_counts_as_an_install(self):
+        """An option may take the next word as its value: `npm --prefix test ci` installs in a folder called test."""
+        for command, named in (("npm --prefix test ci", "unknown"), ("npm -C run install", "unknown"), ("npm -w test i foo", "unknown"),
+                               ("npm --prefix=test ci", "ci"), ("npm --silent run build", "run"), ("npm -s test", "test"), ("npm -y exec x", "exec"),
+                               ("node --no-warnings --max-old-space-size=4096 --disable-proto=delete /p/npm-cli.js ci", "ci"),
+                               ("node -r /p/a.js --require /p/b.js --title x /p/npm-cli.js install", "install"),
+                               ("node --a --b --c --d /p/npx-cli.js tool", "exec"), ("npm", "unknown"), ("npm --version", "unknown"),
+                               ("node /srv/server.js --tool x --manager npm", None), ("agent --model m write a note on npm install", None),
+                               ("node server.js", None), ("vim npm.md", None)):
+            self.assertEqual(clean.clean_npm_command(command), named, command)
+        for command in ("npm --prefix test ci", "npm -C run install", "npm -w test i foo",
+                        "node --no-warnings --max-old-space-size=4096 --disable-proto=delete /p/npm-cli.js ci"):
+            item = self.run_npm(ps((20, 1, 5 * HOUR, command), (21, 20, 5 * HOUR, "sh -c node install.js")))
+            self.assertRegex(item.get("keep", ""), "^in-use:npm-", command)
+        self.assertTrue(self.cache.exists())
+
     def test_an_npx_that_may_still_be_fetching_keeps_it(self):
         young = ps((30, 1, 60, "npx some-server"), (31, 30, 50, "sh -c node postinstall.js"))
         childless = ps((30, 1, 5 * HOUR, "npm exec some-server"))
-        for rows in (young, childless):
+        ended = ps((30, 1, 5 * HOUR, "npm exec some-server"), (31, 30, 5 * HOUR, "(node)", "Z+"))   # its only program is a zombie
+        for rows in (young, childless, ended):
             self.assertRegex(self.run_npm(rows).get("keep", ""), "^in-use:npx-may-be-fetching")
         self.assertTrue(self.cache.exists())
 
@@ -141,6 +158,11 @@ class NpmInUse(Home):
             clean.clean_npm_gate("npm")
             with self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
                 clean.clean_npm_gate("npx")
+        # the server hides its path and started a tool of some project: that `node_modules` says nothing about the server's own folder
+        elsewhere = ps(*hidden, (12, 11, HOUR, "node /work/site/node_modules/esbuild/bin/esbuild"))
+        with mock.patch.object(clean, "clean_run", fake_ps([elsewhere])), \
+                self.assertRaisesRegex(clean.ReapRefused, "in-use:npx-program-unknown"):
+            clean.clean_npm_gate("npx")
 
     def test_a_process_list_that_cannot_be_read_keeps_everything(self):
         with mock.patch.object(clean, "clean_run", return_value=(1, "")), self.assertRaisesRegex(clean.ReapRefused, "probe-failed:ps"):
@@ -179,6 +201,26 @@ class UnsizedToolCache(Home):
         self.assertEqual(self.one().get("keep"), "pruned-within-6h:size-unknown")
         with mock.patch.object(clean, "now", lambda: time.time() + 7 * HOUR):
             self.assertEqual(self.one().get("outcome"), "cleaned")
+        self.assertEqual(self.one().get("outcome"), "cleaned")   # that run is stamped hours ahead of this clock: it cannot hold for ever
+
+    def test_a_tool_that_starts_while_its_cache_is_measured_keeps_it(self):
+        started = []
+        def measure(paths):
+            started.append(1)
+            return 4096, True
+        def running():
+            return {"fake-busy"} if started else set()
+        entry = {"name": "uv", "kind": "tool-cache", "command": "uv", "spec": clean.CLEAN_TOOLS[0], "paths": [str(self.cache)]}
+        with mock.patch.object(clean, "clean_measure_paths", measure), mock.patch.object(clean, "clean_running", running):
+            clean.clean_run_tool(entry, "run")
+        self.assertEqual((entry.get("keep"), entry.get("outcome"), started), ("in-use:fake-busy", None, [1]))
+        self.assertFalse(self.runs.exists())
+
+    def test_a_cache_the_plan_could_not_size_is_not_measured_again(self):
+        entry = {"name": "uv", "kind": "tool-cache", "command": "uv", "spec": clean.CLEAN_TOOLS[0], "paths": [str(self.cache)], "sizeComplete": False}
+        with mock.patch.object(clean, "clean_measure_paths", side_effect=AssertionError("measured")):
+            clean.clean_run_tool(entry, "run")
+        self.assertEqual(entry.get("outcome"), "cleaned")
 
     def test_an_unreadable_cache_is_still_kept(self):
         with mock.patch.object(clean, "reap_metadata_size", return_value={"bytes": 0, "complete": False, "reason": "size-error:PermissionError"}):
@@ -233,8 +275,21 @@ class OverflowCursor(Home):
         self.assertIn("discovery-incomplete", errors[0]["error"])
         self.assertEqual(self.one_pass(2)[0], ["a/node_modules"])
 
-    def test_a_walk_that_gets_nowhere_is_an_error(self):
-        self.assertIn("discovery-incomplete", self.one_pass(0)[1][0]["error"])
+    def test_every_walk_reads_at_least_one_folder_further(self):
+        """Even one with no time at all: it reads the folders above its place again, which must not use up what it may spend."""
+        found = [self.one_pass(0)[0] for _ in range(4)]
+        self.assertEqual(found, [[], ["a/node_modules"], ["b/node_modules"], ["c/node_modules"]])
+        self.assertEqual(len(self.one_pass(None)[0]), 3)
+
+    def test_a_folder_with_more_entries_than_the_bound_does_not_stop_every_later_walk(self):
+        for index in range(12):
+            (self.top / "a" / f"sub{index:02}").mkdir()
+        found = []
+        with mock.patch.object(clean, "CLEAN_REGEN_ENTRIES", 5):
+            for _ in range(6):
+                found += self.one_pass(None)[0]
+        self.assertIn("b/node_modules", found)
+        self.assertIn("c/node_modules", found)
 
     def test_a_cursor_that_is_damaged_starts_from_the_top(self):
         for value in ("nonsense", json.dumps({"top": str(self.top), "at": [7]}), json.dumps({"top": "/elsewhere", "at": ["c"]})):
@@ -296,6 +351,42 @@ class BoundedSweeps(Home):
     def test_a_goal_that_is_met_never_begins_above_the_routine_rules(self):
         self.climb(700)
         self.assertEqual(self.climb(1, used=50)[0], [clean.CLEAN_RUNGS[0]])
+
+    def observe(self, used: float, state: dict | None = None) -> str | None:
+        with clean.db() as conn:
+            if state is not None:
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)", (clean.CLEAN_AUTO_KEY, json.dumps(state)))
+            disk = {"path": str(self.tmp), "usedBytes": int(used * 10 ** 9), "freeBytes": int((100 - used) * 10 ** 9), "usedPercent": used}
+            return clean.clean_auto_observe(conn, {"cleanAtPercent": 80, "cleanToPercent": 60}, disk)
+
+    def test_new_pressure_begins_at_the_routine_rules(self):
+        """The strong rungs are for pressure that lasts, not for the next one after the disk recovered."""
+        rungs, hours_ago = list(clean.CLEAN_RUNGS), time.time() - 2 * HOUR
+        unmet = {"at": hours_ago, "freeBytes": 12 * 10 ** 9, "usedPercent": 88, "goalMet": False, "removedBytes": 5}
+        self.climb(700)
+        self.assertEqual(self.observe(88, unmet), "pressure")   # the same pressure goes on ...
+        self.assertEqual(self.climb(700)[0], rungs[2:4])         # ... and so does the ladder
+        self.assertIsNone(self.observe(50, unmet))               # recovered
+        self.assertEqual(self.observe(86), "crossed")
+        self.assertEqual(self.climb(700)[0], rungs[:2])
+        self.assertTrue(self.observe(86, {**unmet, "usedPercent": 70}))   # it fell below the high mark, not to the low one, and rose again
+        self.assertEqual(self.climb(700)[0], rungs[:2])
+        self.assertTrue(self.observe(86, {**unmet, "goalMet": True}))
+        self.assertEqual(self.climb(1)[0], rungs)
+
+    def test_a_value_that_only_equals_a_rung_is_none(self):
+        with clean.db() as conn:
+            for value in ("true", "2.0", '"routine"', "99", "null"):
+                conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                             (clean.CLEAN_LADDER_CURSOR, f'{{"rung": {value}, "at": {time.time()}}}'))
+                conn.commit()
+                self.assertEqual(clean.clean_ladder_start([0, 1, 2]), 0, value)
+
+    def test_a_pass_that_ran_out_of_time_earns_no_quiet_hour(self):
+        out = self.climb(700)[1]
+        self.assertIn("nextRung", out)
+        self.assertTrue(clean.clean_pass_incomplete({"nextRung": out["nextRung"], "summary": {}, "rungs": []}))
+        self.assertFalse(clean.clean_pass_incomplete({"summary": {}, "rungs": []}))
 
     def test_a_pass_someone_asked_for_climbs_the_whole_ladder(self):
         self.climb(700)

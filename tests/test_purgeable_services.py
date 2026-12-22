@@ -26,7 +26,8 @@ class PurgeableServices(unittest.TestCase):
 
     def test_a_query_that_fails_or_crashes_is_named_and_harmless(self):
         self.assertEqual(self.ask(returncode=-10), {"error": "query-failed:exit--10"})
-        self.assertEqual(self.ask(stdout="no json"), {"error": "query-unreadable"})
+        for text in ("no json", '{"com.apple.x": {"1": Infinity}}', '{"com.apple.x": {"1": NaN}}', '{"com.apple.x": 5}', "[]"):
+            self.assertEqual(self.ask(stdout=text), {"error": "query-unreadable"}, text)
         self.assertEqual(self.ask(raises=subprocess.TimeoutExpired("x", 1)), {"error": f"timeout-{audit.PURGEABLE_SECONDS}s"})
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS only")

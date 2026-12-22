@@ -400,7 +400,7 @@ def purgeable_services(volume: str) -> dict:
     try:
         answer = json.loads(done.stdout)
         sizes = {name: (int(row.get("1") or 0), int(row.get("4") or 0)) for name, row in answer.items() if not name.startswith("CACHE_DELETE_")}
-    except (ValueError, TypeError, AttributeError):
+    except (ValueError, TypeError, AttributeError, OverflowError):
         return {"error": "query-unreadable"}
     found = [{"name": PURGEABLE_NAMES.get(name, name), "service": name, "bytes": first, "maxBytes": max(first, last),
               **({"note": SPOTLIGHT_NOTE} if name == "com.apple.metadata.mds.cachedelete" else {})}

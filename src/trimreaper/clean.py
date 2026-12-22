@@ -412,6 +412,7 @@ def clean_program(token: str) -> str:
 # Everything else npm can do, and every command line this cannot read, still counts as an install.
 CLEAN_NPM_RUNNERS = frozenset({"run", "run-script", "rum", "urn", "test", "t", "tst", "start", "stop", "restart"})
 CLEAN_NPM_EXEC = frozenset({"exec", "x"})
+CLEAN_NPM_FLAGS = frozenset({"-s", "--silent", "-q", "--quiet", "-d", "-dd", "-ddd", "--verbose", "-y", "--yes"})   # these take no value
 CLEAN_NPM_FETCH_SECONDS = 600     # an npx younger than this may still be fetching, whatever it has started
 
 
@@ -425,34 +426,48 @@ def clean_ps_age(text: str) -> float:
 
 
 def clean_ps_rows() -> list[tuple[str, str, float, str]]:
-    """(pid, parent, age in seconds, command line) of every process but this one, read fresh."""
-    code, out = clean_run(["ps", "-axww", "-o", "pid=,ppid=,etime=,command="], 30)
+    """(pid, parent, age in seconds, command line) of every process but this one, read fresh. One that has ended and only waits for its
+    parent to notice (a zombie) runs nothing and is left out."""
+    code, out = clean_run(["ps", "-axww", "-o", "pid=,ppid=,stat=,etime=,command="], 30)
     if code != 0 or not out.strip():
         raise ReapRefused(f"probe-failed:ps:{code}")
     rows, me = [], str(os.getpid())
     for line in out.splitlines():
-        parts = line.split(None, 3)
-        if len(parts) == 4 and parts[0] != me:
-            rows.append((parts[0], parts[1], clean_ps_age(parts[2]), parts[3]))
+        parts = line.split(None, 4)
+        if len(parts) == 5 and parts[0] != me and not parts[2].startswith("Z"):
+            rows.append((parts[0], parts[1], clean_ps_age(parts[3]), parts[4]))
     return rows
 
 
 def clean_npm_command(command: str) -> str | None:
-    """None when the command line runs no npm; else its npm command (`install`, `run`, ...), `exec` for npx, `unknown` when none is named."""
-    words = command.split()
-    for index, word in enumerate(words[:4]):
-        program = "" if word.startswith("-") else clean_program(word)
+    """None when the command line runs no npm; else its npm command (`install`, `run`, ...), `exec` for npx, `unknown` when that is not
+    certain. npm may be named in the first four words, or later when only options stand between it and its interpreter; the word after an
+    option may be the option's value (`node -r hook.js npm-cli.js`). In the same way `npm --prefix test ci` is an install in a folder
+    called test, so the command is read only when nothing before it could take it as a value."""
+    words, script = command.split(), False   # script: a word that no option before it can have taken, so the interpreter runs that
+    for index, word in enumerate(words):
+        if index > 3 and script:
+            break
+        if word.startswith("-"):
+            continue
+        program = clean_program(word)
         if program == "npx":
             return "exec"
         if program == "npm":
-            named = next((w.lower() for w in words[index + 1:] if not w.startswith("-")), "unknown")
-            return "exec" if named in CLEAN_NPM_EXEC else named
+            for named in words[index + 1:]:
+                if not named.startswith("-"):
+                    return "exec" if named.lower() in CLEAN_NPM_EXEC else named.lower()
+                if "=" not in named and named not in CLEAN_NPM_FLAGS:
+                    break
+            return "unknown"
+        script = script or (index > 0 and (not words[index - 1].startswith("-") or "=" in words[index - 1]))
     return None
 
 
 def clean_npm_gate(kind: str) -> None:
     """ReapRefused while an npm install or fetch is, or may be, in progress. `npx` (the folders npx runs programs from) also needs every
-    running npx to show where its program runs from: a program that hides its path could be running from the folder being judged."""
+    running npx to show, by a path below `_npx`, where its program runs from: a program that hides its path could be running from the folder
+    being judged. Any other `node_modules` proves nothing, a server may well start a tool of the project it works in."""
     rows = clean_ps_rows()
     children: dict[str, list] = {}
     for row_ in rows:
@@ -475,7 +490,7 @@ def clean_npm_gate(kind: str) -> None:
                 seen.add(child[0])
                 below.append(child[3])
                 pending.extend(children.get(child[0], []))
-        if not any("/node_modules/" in text or "/_npx/" in text for text in below):
+        if not any("/_npx/" in text for text in below):
             raise ReapRefused(f"in-use:npx-program-unknown:pid {pid}")
 
 
@@ -3294,17 +3309,20 @@ def clean_regen_walk(top: str, errors: list, start: tuple = ()) -> tuple[list[tu
     """(path, kind) of every regenerable folder below `top`, names only, never entering one, a repository's .git, a protected name, a
     vendored copy, a shipped bundle's Contents tree or a link; and where the walk stopped, None when it reached the end. Folders are visited
     in name order, so a walk that starts at `start` (the parts below `top` where an earlier one stopped) skips exactly what that one visited.
-    Bounded by entries and time."""
-    found, count, deadline = [], 0, time.monotonic() + CLEAN_REGEN_SECONDS
+    Bounded by entries and time, but it always reads one folder further than the last one: the folders above `start`, read again on the way
+    there, do not count, or one with more entries than the bound would stop every walk at the same place."""
+    found, count, further, deadline = [], 0, False, time.monotonic() + CLEAN_REGEN_SECONDS
     stack = [((), top)]
     while stack:
         parts, folder = stack.pop()
         if len(parts) > REAP_MAX_DEPTH:
             continue
-        if count > CLEAN_REGEN_ENTRIES or time.monotonic() > deadline:
+        above = len(parts) < len(start) and parts == start[:len(parts)]
+        if further and (count > CLEAN_REGEN_ENTRIES or time.monotonic() > deadline):
             return found, parts
         entries = clean_scan(folder, "regenerable-output", errors)
-        count += len(entries)
+        if not above:
+            count, further = count + len(entries), True
         below = []
         for entry in sorted(entries, key=lambda e: e.name):
             name, at = entry.name, (*parts, entry.name)
@@ -3352,7 +3370,7 @@ def clean_overflow_find(overflow: str, errors: list, save: bool) -> list[tuple[s
     except (ValueError, TypeError, RecursionError, sqlite3.Error, OSError, HostError):
         start = ()
     found, stopped = clean_regen_walk(overflow, errors, start)
-    if stopped is not None and (not save or stopped <= start):   # a dry run keeps no place to go on from; not one folder further is an error too
+    if stopped is not None and not save:   # a dry run keeps no place to go on from
         errors.append({"clean": "regenerable-output", "error": f"discovery-incomplete: {clean_tilde(overflow)}"})
     clean_memo_put("overflow-found", found)
     if save and (stopped is not None or start):
@@ -3640,7 +3658,7 @@ def clean_apply_tool_prune_skips(entries: list[dict]) -> None:
             continue
         if not entry.get("sizeComplete", True):
             at = value.get("at")
-            if value.get("unsized") and isinstance(at, (int, float)) and now() - at < CLEAN_TOOL_UNSIZED_HOURS * 3600:
+            if value.get("unsized") and isinstance(at, (int, float)) and 0 <= now() - at < CLEAN_TOOL_UNSIZED_HOURS * 3600:
                 entry["keep"] = f"pruned-within-{CLEAN_TOOL_UNSIZED_HOURS}h:size-unknown"
             continue
         last_after = value.get("afterBytes")
@@ -4071,9 +4089,12 @@ def clean_tool_marked(entry: dict) -> str | None:
 
 
 def clean_run_tool(entry: dict, run_id: str) -> None:
-    busy = sorted(set(entry["spec"]["busy"]) & clean_running())  # fresh, right before it runs
-    if busy:
-        entry["keep"] = "in-use:" + ",".join(busy)
+    def in_use() -> bool:
+        busy = sorted(set(entry["spec"]["busy"]) & clean_running())
+        if busy:
+            entry["keep"] = "in-use:" + ",".join(busy)
+        return bool(busy)
+    if in_use():
         return
     if entry["name"].startswith("docker-"):
         reason = clean_docker_ready()
@@ -4083,12 +4104,14 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
     paths = list(entry.get("paths") or entry.get("sizePaths") or [])
     places = [reap_canon(p) for p in (clean_home(), *(entry.get("paths") or ()), *(entry.get("sizePaths") or ()))]
     allowed_by = reap_marker_state(*places)
-    before_size = clean_measure_paths(paths) if paths else None
+    before_size = clean_measure_paths(paths) if paths and entry.get("sizeComplete", True) else None   # the plan could not size it: nor can this
     before = clean_free()
     # after the measuring, which can take a while: the tool removes from here on
     held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None) or clean_tool_gate(entry)
     if held:
         entry["keep"] = held
+        return
+    if in_use():   # last: the tool may have been started while its cache was measured
         return
     clean_receipt("plan", entry, run_id)
     try:
@@ -4107,8 +4130,8 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
     after = clean_free()
     entry["outcome"], entry["dfDeltaBytes"] = outcome, (after - before) if None not in (before, after) else None
     if outcome == "cleaned" and paths:
-        after_size = clean_measure_paths(paths)
-        if before_size and before_size[1] and after_size[1]:
+        after_size = clean_measure_paths(paths) if before_size and before_size[1] else None
+        if after_size and after_size[1]:
             reduced = max(0, before_size[0] - after_size[0])
             entry["removedBytes"] = reduced
             clean_remember_tool_prune(entry, before_size[0], after_size[0], reduced)
@@ -4819,8 +4842,8 @@ def clean_ladder_start(rungs: list) -> int:
             stored = row(conn, "SELECT value FROM meta WHERE key=?", (CLEAN_LADDER_CURSOR,))
         value = json.loads(stored["value"]) if stored else {}
         fresh = 0 <= now() - float(value["at"]) < CLEAN_LADDER_CURSOR_HOURS * 3600
-        return rungs.index(value["rung"]) if fresh else 0
-    except (KeyError, ValueError, TypeError, AttributeError, sqlite3.Error, OSError, HostError):
+        return rungs.index(value["rung"]) if fresh and type(value["rung"]) in (int, str) else 0   # `true` and 2.0 equal a rung, and are none
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError, sqlite3.Error, OSError, HostError):
         return 0
 
 
@@ -6133,7 +6156,7 @@ CLEAN_PASS = clean_pass  # the pass itself, whatever a host later binds the name
 def clean_pass_incomplete(out: dict) -> bool:
     """Partial work cannot earn an extended quiet period, even if the measured removal was zero."""
     def partial(record):
-        return any(record.get(key) for key in ("stopped", "incomplete", "errors", "deferred"))
+        return any(record.get(key) for key in ("stopped", "incomplete", "errors", "deferred", "nextRung"))
     if partial(out) or (out.get("summary") or {}).get("failed"):
         return True
     for rung in out.get("rungs") or ():
@@ -6182,6 +6205,7 @@ def clean_auto_observe(conn, policy: dict, disk: dict | None, event=None) -> str
     if percent <= low:
         if state:
             conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_AUTO_KEY,))
+        conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_LADDER_CURSOR,))   # recovered: the next pressure begins at the routine rules
         return None
     event = policy.get("cleanEventToken") if event is None else event
     # A pass that removed nothing found nothing to wait out in ten minutes: retrying every tick only refills the log. A changed release
@@ -6198,6 +6222,8 @@ def clean_auto_observe(conn, policy: dict, disk: dict | None, event=None) -> str
     quiet = state.get("removedBytes") == 0 and not (state.get("incomplete") or urgent or crossed or released)
     if state and now() - float(state.get("at") or 0) < (CLEAN_AUTO_QUIET_SECONDS if quiet else CLEAN_AUTO_SECONDS):
         return None
+    if crossed or not state:   # new pressure never goes on with the strong rung an earlier one had reached
+        conn.execute("DELETE FROM meta WHERE key=?", (CLEAN_LADDER_CURSOR,))
     if not state:
         return "crossed" if percent >= high else None
     if state.get("goalMet") is not True and event is not None and event != state.get("event"):
