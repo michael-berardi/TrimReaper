@@ -472,13 +472,14 @@ def clean_npm_command(command: str) -> str | None:
     return found
 
 
+CLEAN_NPX_SHELLS = frozenset({"node", "sh", "bash", "zsh"})   # starters that can run more than the one npx their command line begins with
 CLEAN_NPX_TITLE = ["npm", "exec"]   # npm gives its process this title as soon as it runs, whether it was started as npx or as npm
 
 
 def clean_npx_wrapper(command: str) -> bool:
-    """Whether this only waits for an npx it started: a version manager's shim, `caffeinate -i npx`, a shell. In front of npx it may name
-    nothing but starters, options and settings. Never npm itself: what it ran may have become another npx (`exec npx b`) and left
-    something behind that still runs from the first folder. Nor a program with the word npx among its arguments."""
+    """Whether this only waits for an npx it started: a version manager's shim, `caffeinate -i npx`. In front of npx it may name nothing but
+    starters, options and settings. Never a shell (`sh -c 'npx a && npx b'`, a script, `npm run`) nor npm itself: what they ran before may
+    have left something behind that still runs from its folder. Nor a program with the word npx among its arguments."""
     words = command.split()
     if not words or words[0] == "npm":   # its title, `npm exec` or `npm x`; a wrapper is named by a path or stands in front of it
         return False
@@ -488,7 +489,7 @@ def clean_npx_wrapper(command: str) -> bool:
             continue
         if program in ("npm", "npx"):
             return True
-        if program == "node" or program not in CLEAN_NPM_STARTERS:
+        if program in CLEAN_NPX_SHELLS or program not in CLEAN_NPM_STARTERS:
             return False
     return False
 
