@@ -16,6 +16,13 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
 2. **Retention.** Only the `disposable` class is ever removed. It comes from a `.ut-retention-disposable` marker on the
    folder, or is derived in a few named cases: build output in a finished job's clone, a tool cache (valid
    `CACHEDIR.TAG`), an expired clone or scratch folder. A separate `markedEvidenceExpiryDays` (5) rule also derives disposable for marked job-cache children strictly after terminal completion plus that window, only with a surviving regular, owned, non-empty `report.md`. Reports, summary/outcome, handoffs, receipts, customer, release/runtime/rollback and protected-archive material stay. A name is a class: a record in any position, a camelCase name, a retained class (customer, release, runtime, rollback, credential, secret, signing, entitlement, keychain, provisioning, certificate, token, key, cloud or OAuth material) and a key, certificate or profile extension are all retained, and a folder holding such a name anywhere below it is kept whole, because a job cache subdirectory is removed as a unit. An evidence marker on the job root may expire its bulky children but the root and marker stay. Other preserving markers still win.
+   A preserving marker keeps the whole folder: every parent of an item, up to and including your home (the volume's root for a
+   path outside home), is read when the item is listed, in a dry run, and again right before the first byte goes. A `disposable`
+   marker, a cache tag or an expired window further down never outranks it. A parent that cannot be listed, several markers in one
+   folder, an unknown label or a marker that is not a plain file of yours count as a preserving marker. The result names the
+   folder in `retentionFrom`. The same check guards linked worktrees and their repository entries, loose temp files, evidence
+   files, superseded archives, tool caches (the tool is not run), `gzip` originals and orphans on the overflow volume. Moving a
+   folder to the overflow volume is not a removal: its verified copy stays readable at the same path.
 3. **Boundary.** The path is canonical, inside a configured root, named for the job that owns it, and below no protected
    name. The root is never your home, a system folder, or anything that encloses one.
 4. **Fence.** Device and inode of the root and of every folder down to the item are recorded. The removal re-opens that
@@ -45,7 +52,8 @@ finishes, in case it is resumed. A **build queue** is any tool that takes a per-
    an enclosing repository. Checkout paths are made absolute before Git changes directory. The `.git` entry, its resolved
    Git directory and any `commondir` pointer and directory must belong to the running uid; otherwise the gate refuses
    with `git-error:unsafe-metadata:foreign-owner`, even though explicit `--git-dir` bypasses Git's own ownership check.
-9. **Size.** Bounded metadata walk; an incomplete size refuses (and the next pass gets twice the budget).
+9. **Size.** Bounded metadata walk; an incomplete size refuses (and the next pass gets twice the budget). Hard links count once,
+   and so do pure APFS clones inside the item (same clone id, asked only for files over 4 KiB of an already seen size).
 10. **Plan receipt.** A complete JSON line is appended and flushed to disk (`F_FULLFSYNC` on macOS) before anything goes.
     If it cannot be written, nothing is removed.
 11. **No process.** `lsof` and `ps` are probed fresh: an open file, a working directory or a command line inside the

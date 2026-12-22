@@ -3,6 +3,7 @@ the dead-owner path acknowledged a run that had already written plan receipts)."
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +23,7 @@ def _dead_pid() -> int:
 class DeadOwnerReceipts(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="trimreaper-receipts-"))
+        self.addCleanup(shutil.rmtree, self.dir, ignore_errors=True)
         patcher = mock.patch.object(core, "reap_receipt_dir", return_value=self.dir)
         patcher.start()
         self.addCleanup(patcher.stop)

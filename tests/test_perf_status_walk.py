@@ -195,7 +195,7 @@ class TestStatusWalkPerfAndEquivalence(Home):
         # and single-walk bounds on both descriptor scandir and dir_fd stat counts.
         self.assertEqual(fd_walks, 1, f"expected 1 walk of disposable tree, got {fd_walks}")
         self.assertEqual(vendored_calls, 0, f"expected 0 eager vendored scans, got {vendored_calls}")
-        self.assertLessEqual(fd_scandir_calls, expected_dirs + 4, f"expected <= {expected_dirs + 4} fd scandir calls (1 walk + root marker checks), got {fd_scandir_calls}")
+        self.assertLessEqual(fd_scandir_calls, expected_dirs + 10, f"expected <= {expected_dirs + 10} fd scandir calls (1 walk + root marker checks + 3 parents read twice for markers), got {fd_scandir_calls}")
         self.assertLessEqual(stat_calls, expected_entries + 6, f"expected <= {expected_entries + 6} dir_fd stat calls (1 walk), got {stat_calls}")
 
 

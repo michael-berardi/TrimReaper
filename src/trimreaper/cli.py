@@ -146,8 +146,16 @@ def cmd_reap(args) -> dict:
     return core.tool_reap(params)
 
 
+def _is_owner_busy(entry) -> bool:
+    if isinstance(entry, dict):
+        text = str(entry.get("error") or "")
+    else:
+        text = str(entry or "")
+    return "cleanup-owner-busy:" in text
+
+
 def cmd_tick(args) -> dict:
-    actions, errors = [], []
+    actions, errors, deferred = [], [], []
     with host.db() as conn:
         policy = host.load_policy()
         core.reap_tick(conn, policy, [], actions, errors)
@@ -169,7 +177,15 @@ def cmd_tick(args) -> dict:
         errors.extend(moved.get("errors", []))
     except (host.HostError, core.ReapRefused, OSError) as error:
         errors.append(f"offload: {error}")
-    out = {"at": host.iso(), "actions": actions, "errors": errors}
+    remaining = []
+    for err in errors:
+        if _is_owner_busy(err):
+            deferred.append(err)
+        else:
+            remaining.append(err)
+    out = {"at": host.iso(), "actions": actions, "errors": remaining}
+    if deferred:
+        out["deferred"] = deferred
     if args.record:
         private_schedule_log()
         out["receiptsPruned"] = prune_old_receipts()

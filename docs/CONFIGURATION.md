@@ -53,7 +53,8 @@ Paths are absolute or start with `~/`. Here `~` is the reap home (`home`), not t
 | `cleanEscalateRepoHours` | `2` | Rung 1: regenerable output of a repository idle this many hours goes, whatever `projectIdleHours` says and even when the repository is dirty or has a stash. |
 | `compressLogsIdleDays` | `2` | History files (transcripts, receipts, logs) unchanged this many days get lossless compression (`compressLogsMode`); nothing is lost. `0`: off. |
 | `compressLogsRoots` | `[]` | Folders inside home that `compress-logs` walks recursively (for example an agent's session-history folder); relative to home unless absolute or `~`-prefixed. Home itself, `/`, `.git` and protected names are refused. Empty: the target does nothing. Besides `.jsonl`, `.json`, `.log`, `.md` and `.txt`, closed SQLite stores (`.db`, `.sqlite`, `.sqlite3` with no `-wal`, `-shm` or `-journal` beside them) are compressed too. |
-| `compressLogsMode` | `"apfs"` | `"apfs"` (default): transparent lossless APFS compression via `afsctool` (filenames unchanged). `"gzip"`: opt-in verified `.gz` compression (`gzip -c`, byte-verified with `gzip -dc`, then original unlinked). Note: already-gzipped stores gain nothing from `compress-logs`, and files smaller than 128 KiB are skipped. |
+| `compressLogsMode` | `"apfs"` | `"apfs"` (default): transparent lossless APFS compression via `afsctool` (filenames unchanged). `"gzip"`: opt-in verified `.gz` compression (`gzip -c`, byte-verified with `gzip -dc`, then original unlinked). Note: already-gzipped stores gain nothing from `compress-logs`, and files smaller than `compressLogsMinBytes` are skipped. |
+| `compressLogsMinBytes` | `16384` | `compress-logs` skips files smaller than this many bytes. |
 | `cleanEmergencyPercent` | `90` | At or above this measured occupancy, rungs 2 and up accept worktrees and finished jobs' folders idle `cleanEmergencyHours`. `0`: off. |
 | `cleanEmergencyHours` | `6` | The idle window the emergency uses; every other gate is unchanged. |
 | `taggedCacheIdleHours` | `6` | A folder holding a valid `CACHEDIR.TAG` (build caches other than Cargo targets, found under the job cache, agent scratch, worktree homes, code homes and the user temp folder) goes once nothing in it changed for this many hours, no process holds it, no build tool runs and it holds no release artifact. Ladder rungs use at most 2. `0`: off. |
@@ -99,7 +100,7 @@ Keep active transcripts and run logs on the internal SSD while transparently com
 }
 ```
 
-- `compress-logs` skips files under 128 KiB and already-compressed `.gz` stores; for already-gzipped session or archive stores, configure an `offload.sources` entry with `children: true` and `quietMinutes` (e.g. `20160` = 14 days).
+- `compress-logs` skips files under 16 KiB (`compressLogsMinBytes`) and already-compressed `.gz` stores; for already-gzipped session or archive stores, configure an `offload.sources` entry with `children: true` and `quietMinutes` (e.g. `20160` = 14 days).
 - Avoid adding active package-manager caches (such as `~/.cache/uv`) to `offload.sources`: let `dev-tool-caches` prune them in place instead of symlinking a live cache onto a removable drive.
 
 ## Jobs

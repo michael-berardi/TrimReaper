@@ -730,9 +730,7 @@ def clean_worktree_gates(entry: dict, idle_days: float, table: dict | None, arch
     if any(reap_protected(part) for part in Path(path).parts):
         raise ReapRefused("protected-ancestor")
     reap_vet_root(os.path.dirname(path))  # the removal fences from the parent: never the home folder or a system folder
-    retention = reap_cache_retention(path)
-    if retention not in ("unmarked", REAP_DISPOSABLE):
-        raise ReapRefused("retention:" + retention)
+    clean_marker_gate(path)
     # A worktree whose OWN folder name gives jobs that all finished cloneExpiryDays ago, settled with no open worker, no live
     # successor and nobody awaiting them, is finished work: it waits CLEAN_PROJECT_JOB_IDLE_HOURS of quiet instead of
     # worktreeIdleDays (every other gate below still holds). Ancestor names never shorten a wait; an unknown or live job keeps
@@ -819,12 +817,28 @@ def clean_entry_gates(entry: dict) -> None:
         raise ReapRefused("folder-present")
     if "locked" in entry["git"] or not gitdir or os.path.lexists(os.path.join(gitdir, "locked")):
         raise ReapRefused("worktree-locked" if gitdir else "worktree-entry-unknown")
+    clean_marker_above(gitdir)  # the entry lives in the repository: a marked repository keeps it
     if not os.path.isdir(os.path.dirname(entry["path"])):
         raise ReapRefused("folder-missing:parent-absent-maybe-unmounted")
     age = (now() - os.lstat(os.path.join(gitdir, "gitdir")).st_mtime) / 86400
     if age < REAP_WORKTREE_STALE_DAYS:
         raise ReapRefused(f"folder-missing:entry-{age:.0f}d-of-{REAP_WORKTREE_STALE_DAYS}d")
     clean_commits_saved(entry["repo"], f"worktrees/{os.path.basename(gitdir)}/HEAD")
+
+
+def clean_marker_above(path: str) -> None:
+    """A retention marker on any parent folder keeps everything below it; so does a parent whose marker cannot be read."""
+    above = reap_marker_above(path)
+    if above:
+        raise ReapRefused("retention:" + above[0])
+
+
+def clean_marker_gate(path: str) -> None:
+    """The folder's own marker, then every parent's."""
+    retention = reap_cache_retention(path)
+    if retention not in ("unmarked", REAP_DISPOSABLE):
+        raise ReapRefused("retention:" + retention)
+    clean_marker_above(path)
 
 
 def clean_folder_gates(path: str) -> None:
@@ -836,13 +850,7 @@ def clean_folder_gates(path: str) -> None:
             raise ReapRefused("protected-ancestor")
         if not stat.S_ISDIR(os.lstat(folder).st_mode):
             raise ReapRefused("non-directory-ancestor")
-    home = reap_canon(reap_home())
-    for folder in (absolute, *absolute.parents):
-        retention = reap_cache_retention(str(folder))
-        if retention not in ("unmarked", REAP_DISPOSABLE):
-            raise ReapRefused("retention:" + retention)
-        if str(folder) == home:
-            break
+    clean_marker_gate(str(absolute))
     reap_protected_scan(path, markers=True)
 
 
@@ -1175,6 +1183,10 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "npm-npx", "busy": ("npm", "npx"), "paths": ((".npm", "_npx"),)},
     {"tool": "gemini-updates", "busy": ("gemini",), "paths": (("Library", "Caches", "com.google.GeminiMacOS", "Updates"),)},
     {"tool": "codex-sparkle", "busy": ("codex",), "paths": (("Library", "Caches", "com.openai.codex", "org.sparkle-project.Sparkle"),)},
+    {"tool": "splash-prefix-cache", "busy": ("splash",), "paths": (("Library", "Caches", "Splash", "prefix-cache"),)},
+    {"tool": "carl-npm-cache", "busy": ("npm", "npx"), "paths": ((".carl", "spill", "cache", "npm"),)},
+    {"tool": "codex-plugin-cache", "busy": ("codex",), "paths": ((".codex", "plugins", "cache"),)},
+    {"tool": "clack-cas", "busy": ("clack", "clackc"), "paths": ((".cache", "clack"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
 CLEAN_DARWIN_USER_CACHES = (
@@ -2151,6 +2163,7 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
     path, kind = entry["path"], entry["name"]
     is_fresh = (table is None) if fresh is None else fresh
     clean_output_boundary(entry)
+    clean_once(("above", os.path.dirname(path)), lambda: clean_marker_above(path), is_fresh)  # one look per parent and pass, fresh at removal
     if "exactIdentity" in entry and clean_exact_identity(path) != entry["exactIdentity"]:
         raise ReapRefused("exact-path:identity-changed")
     if kind == "tagged-caches":  # its own window: a job folder's evidence window (clean_scratch_debris_gates) does not apply to a cache
@@ -2476,12 +2489,17 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
         if temp_file_candidates:
             held_inodes, cmds = clean_temp_files_held(table or {}, [r for r, _, _ in temp_file_candidates])
             for root, file_hours, root_files in temp_file_candidates:
+                try:
+                    clean_marker_gate(root)
+                    keep = {}
+                except ReapRefused as refusal:
+                    keep = {"keep": str(refusal)}
                 kept_files = [f for f in root_files
                               if (f[1], f[2]) not in held_inodes and not clean_temp_file_cmd_match(root, f[0], cmds)]
                 if kept_files:
                     entries.append({"name": "agent-leftovers", "kind": "temp-file-batch", "path": root, "root": root,
                                     "paths": [], "tier": "safe", "idleHours": file_hours, "files": kept_files,
-                                    "fileCount": len(kept_files), "bytes": sum(f[6] for f in kept_files), "sizeComplete": True})
+                                    "fileCount": len(kept_files), "bytes": sum(f[6] for f in kept_files), "sizeComplete": True, **keep})
     return entries
 
 
@@ -3244,6 +3262,9 @@ def clean_overflow_home_side(path: str, overflow: str) -> tuple[str | None, bool
                     gitdir = clean_pointer_target(dot_git)
                     broken = not (gitdir and os.path.isfile(os.path.join(gitdir, "HEAD")))
         current = os.path.dirname(current)
+    retention = reap_cache_retention(home)
+    if retention not in ("unmarked", REAP_DISPOSABLE):
+        raise ReapRefused("retention:" + retention)
     return repo, broken
 
 
@@ -3427,7 +3448,7 @@ def clean_apply_tool_prune_skips(entries: list[dict]) -> None:
         if not isinstance(last_after, (int, float)) or isinstance(last_after, bool):
             continue
         size = entry.get("bytes") or 0
-        if size < last_after + CLEAN_TOOL_PRUNE_GROWTH_BYTES:
+        if last_after - CLEAN_TOOL_PRUNE_NOOP_BYTES <= size < last_after + CLEAN_TOOL_PRUNE_GROWTH_BYTES:
             entry["keep"] = f"prune-freed-nothing-last-pass:{size >> 20}MB-since-{int(last_after) >> 20}MB"
 
 
@@ -3450,7 +3471,7 @@ def clean_tool_thresholds(entries: list[dict]) -> None:
 # until the guest trims them. 2026-11-15: a 17 GB disk file held 0.7 GB of data; pruning inside the VM freed nothing on the Mac, the
 # guest's `fstrim` of the data disk did. The clean pass reports such a disk with the steps; `clean --trim-vm` runs them, only for a VM
 # that was stopped before (it is started, pruned, trimmed and stopped again), never for a running one.
-CLEAN_VM_TRIM_MIN_BYTES = 4 << 30     # a disk file occupying at least this much is worth the steps
+CLEAN_VM_TRIM_MIN_BYTES = 2 << 30     # a disk file occupying at least this much is worth the steps
 CLEAN_VM_STEP_SECONDS = 900
 
 
@@ -3725,6 +3746,10 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                 entry["keep"] = not_ready
         if not missing and spec.get("where"):
             entry["paths"] = [p for p in spec["where"]() if os.path.isdir(p)]
+        if "keep" not in entry:
+            held = clean_tool_marked(entry)
+            if held:
+                entry["keep"] = held
         return entry
     def tool_entry(spec):
         try:
@@ -3831,6 +3856,16 @@ def clean_receipt(phase: str, entry: dict, run_id: str, **extra) -> None:
                        "path": entry.get("path"), "command": entry.get("command"), **extra})
 
 
+def clean_tool_marked(entry: dict) -> str | None:
+    """Why a tool may not prune its cache: a marker on the cache folder or any folder above it."""
+    for path in dict.fromkeys([*(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]):
+        try:
+            clean_marker_gate(reap_canon(path))
+        except ReapRefused as refusal:
+            return str(refusal)
+    return None
+
+
 def clean_run_tool(entry: dict, run_id: str) -> None:
     busy = sorted(set(entry["spec"]["busy"]) & clean_running())  # fresh, right before it runs
     if busy:
@@ -3841,6 +3876,10 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
         if reason:
             entry["keep"] = reason
             return
+    held = clean_tool_marked(entry)
+    if held:
+        entry["keep"] = held
+        return
     clean_receipt("plan", entry, run_id)
     paths = list(entry.get("paths") or entry.get("sizePaths") or [])
     before_size = clean_measure_paths(paths) if paths else None
@@ -3917,6 +3956,7 @@ def clean_remove_folder(entry: dict, run_id: str, root: str, allow_git: bool, la
     try:
         entry.pop("_approved", None)
         last_look()
+        clean_marker_above(path)  # whatever the rule's own last look asks, a marked parent keeps the folder
         approved = entry.pop("_approved", None)
         if entry["name"] == "swift-module-caches" and not approved:
             raise ReapRefused("swift-member-proof-missing")
@@ -3958,6 +3998,7 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
     expected_root = os.lstat(root)
     if stat.S_ISLNK(expected_root.st_mode) or not stat.S_ISDIR(expected_root.st_mode):
         raise ReapRefused("root-not-a-real-directory")
+    clean_marker_gate(root)
     clean_receipt("plan", entry, run_id, bytes=entry.get("bytes"), fileCount=len(files))
     free_before = clean_free()
     root_fd = None
@@ -5480,7 +5521,7 @@ CLEAN_COMPRESS_SUFFIXES = (".jsonl", ".json", ".log", ".md", ".txt")
 # is a candidate only when idle and with no -wal, -shm or -journal beside it; the per-file open-handle probe still runs before the swap.
 CLEAN_COMPRESS_DB_SUFFIXES = (".db", ".sqlite", ".sqlite3")
 CLEAN_COMPRESS_DB_SIDECARS = ("-wal", "-shm", "-journal")
-CLEAN_COMPRESS_MIN_BYTES = 128 * 1024
+CLEAN_COMPRESS_MIN_BYTES = 16 * 1024
 CLEAN_COMPRESS_BATCH = 25
 CLEAN_COMPRESS_SECONDS = 300
 CLEAN_COMPRESS_TEMP = ".trimreaper-compress"
@@ -5512,8 +5553,9 @@ def clean_compress_roots(policy: dict, errors: list) -> list[str]:
     return found
 
 
-def clean_compress_candidates(roots: list[str], idle_days: float, at: float):
+def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min_bytes: int | None = None):
     cutoff = at - idle_days * 86400
+    floor = CLEAN_COMPRESS_MIN_BYTES if min_bytes is None else min_bytes
     for root in roots:
         try:
             device = os.lstat(root).st_dev
@@ -5545,7 +5587,7 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float):
                     continue
                 flags = getattr(info, "st_flags", 0)
                 if (not stat.S_ISREG(info.st_mode) or info.st_dev != device or info.st_nlink != 1 or info.st_mode & 0o111
-                        or info.st_uid != os.getuid() or info.st_size < CLEAN_COMPRESS_MIN_BYTES
+                        or info.st_uid != os.getuid() or info.st_size < floor
                         or flags & (CLEAN_UF_COMPRESSED | CLEAN_LOCKED_FLAGS) or reap_scratch_changed(info) > cutoff):
                     continue
                 yield full, info
@@ -5636,6 +5678,14 @@ def clean_compress_one(tool: str, path: str, info, deadline: float) -> str | Non
             pass
 
 
+def clean_compress_marked(folder: str) -> str | None:
+    try:
+        clean_marker_gate(folder)
+    except ReapRefused as refusal:
+        return str(refusal)
+    return None
+
+
 def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str | None:
     """Losslessly gzip `path` to `path + '.gz'`, verified byte-for-byte by decompressing before unlinking the original."""
     dest = path + ".gz"
@@ -5687,6 +5737,9 @@ def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str 
             return "held"
         if clean_compress_identity(os.lstat(path)) != clean_compress_identity(info):
             return "changed-during-compression"
+        held = clean_compress_marked(os.path.dirname(path))
+        if held:
+            return held
         try:
             os.link(temp, dest)
         except FileExistsError:
@@ -5727,7 +5780,10 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
             result["skipped"] = "needs macOS and afsctool (brew install afsctool)"
             return result
     result["roots"] = len(roots)
-    planned = list(clean_compress_candidates(roots, days, now()))
+    min_bytes = policy.get("compressLogsMinBytes", CLEAN_COMPRESS_MIN_BYTES)
+    if not isinstance(min_bytes, int) or isinstance(min_bytes, bool) or min_bytes < 0:
+        min_bytes = CLEAN_COMPRESS_MIN_BYTES
+    planned = list(clean_compress_candidates(roots, days, now(), min_bytes=min_bytes))
     if not planned:
         return result
     try:
@@ -5743,6 +5799,12 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
         except OSError:
             continue
     planned = [(p, i) for p, i in planned if (i.st_dev, i.st_ino) not in held]
+    if mode == "gzip":  # the original goes once its .gz is verified: a marked folder keeps the file itself
+        marks = {folder: clean_compress_marked(folder) for folder in {os.path.dirname(p) for p, _ in planned}}
+        marked = sum(1 for p, _ in planned if marks[os.path.dirname(p)])
+        if marked:
+            result["kept"]["retention"] = marked
+        planned = [(p, i) for p, i in planned if not marks[os.path.dirname(p)]]
     planned.sort(key=lambda pair: (-pair[1].st_size, pair[0]))
     result["planned"] = len(planned)
     result["plannedBytes"] = sum(i.st_size for _, i in planned)

@@ -9,11 +9,13 @@ may start with `~`, which is the configured `home`.
 """
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import shutil
 import sqlite3
+import struct
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -59,6 +61,7 @@ DEFAULT_POLICY = {
     # "apfs" (default): transparent lossless APFS compression via afsctool (filenames unchanged).
     # "gzip": write verified .gz copy and unlink uncompressed original (opt-in for cold archives or when afsctool is absent).
     "compressLogsMode": "apfs",
+    "compressLogsMinBytes": 16384,
     # "archive": save work no remote holds before an expired folder goes; anything else keeps such folders.
     "cloneArchive": "archive",
     # A job whose work is conclusively over (finished, settled, its worker's cleanup record closed after verification, no live
@@ -286,6 +289,9 @@ def check_policy(policy: dict) -> None:
         raise HostError(f"policy compressLogsRoots must be a list of folder paths, not {json.dumps(merged['compressLogsRoots'])}")
     if merged["compressLogsMode"] not in ("apfs", "gzip"):
         raise HostError(f'policy compressLogsMode must be "apfs" or "gzip", not {json.dumps(merged["compressLogsMode"])}')
+    min_bytes = merged["compressLogsMinBytes"]
+    if not isinstance(min_bytes, int) or isinstance(min_bytes, bool) or min_bytes < 0:
+        raise HostError(f"policy compressLogsMinBytes must be a whole number of bytes, not {json.dumps(min_bytes)}")
     for key in ("cloneExpiryDays", "evidenceExpiryDays", "markedEvidenceExpiryDays", "archiveExpiryDays", "cleanWorktreeArchiveExpiryDays",
                 "compressLogsIdleDays", "unsavedArchiveDays", "interruptedExpiryDays"):
         value = merged[key]
@@ -422,6 +428,34 @@ def reap_offload_root() -> Path | None:
     if not isinstance(cfg, dict) or not isinstance(cfg.get("root"), str):
         return None
     return expand(cfg["root"]) / "home"
+
+
+# getattrlist(2) for the inode and the clone id of one file: ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_FILEID, then ATTR_CMNEXT_CLONEID in the
+# extended common group (FSOPT_ATTR_CMN_EXTENDED), never following a link at the path's end (FSOPT_NOFOLLOW).
+CLONE_REQUEST = struct.pack("=HHIIIII", 5, 0, 0x80000000 | 0x02000000, 0, 0, 0, 0x100)
+CLONE_OPTIONS = 0x1 | 0x20
+CLONE_CALL: list = [None]   # resolved on first use; False where the system has none
+
+
+def reap_clone_id(path: str, ino: int) -> int | None:
+    """The id APFS gives a file's data: pure clones of each other have the same one, and a clone that is written to gets a new one.
+    None when the system or volume has none, or `path` no longer is inode `ino`. Metadata only; the file is never opened."""
+    if CLONE_CALL[0] is None:
+        call = False
+        if os.uname().sysname == "Darwin":
+            try:
+                call = ctypes.CDLL(None).getattrlist
+                call.argtypes = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_size_t, ctypes.c_ulong)
+            except (OSError, AttributeError):
+                call = False
+        CLONE_CALL[0] = call
+    if not CLONE_CALL[0]:
+        return None
+    out = ctypes.create_string_buffer(64)
+    if CLONE_CALL[0](os.fsencode(path), CLONE_REQUEST, out, 64, CLONE_OPTIONS) != 0:
+        return None
+    _, _, _, _, _, returned, found, clone = struct.unpack_from("=I5IQQ", out)
+    return clone if returned & 0x100 and found == ino else None
 
 
 def reap_agent_scratch_root() -> Path:

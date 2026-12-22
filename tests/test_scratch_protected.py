@@ -263,7 +263,7 @@ class ScratchProtected(ScratchHome):
                 return mock.Mock(wraps=info, st_uid=os.getuid() + 1, st_mode=info.st_mode,
                                  st_mtime=info.st_mtime, st_mtime_ns=info.st_mtime_ns,
                                  st_ctime=info.st_ctime, st_ctime_ns=info.st_ctime_ns,
-                                 st_dev=info.st_dev, st_ino=info.st_ino, st_blocks=info.st_blocks)
+                                 st_dev=info.st_dev, st_ino=info.st_ino, st_blocks=info.st_blocks, st_size=info.st_size)
             return info
         with mock.patch.object(core.os, "stat", side_effect=foreign), mock.patch.object(core, "reap_archive_tar") as tar:
             out = self.reap()

@@ -1026,7 +1026,7 @@ def kept_by_marker(path: Path) -> str | None:
             with os.scandir(current) as it:
                 for entry in it:
                     entries += 1
-                    if entry.name.startswith(core.REAP_MARKER_PREFIX) and entry.name != core.REAP_MARKER_PREFIX + "disposable":
+                    if core.reap_fold(entry.name).startswith(core.REAP_MARKER_PREFIX) and entry.name != core.REAP_MARKER_PREFIX + "disposable":
                         return entry.name
                     if entry.is_dir(follow_symlinks=False):
                         stack.append(entry.path)
@@ -1034,6 +1034,15 @@ def kept_by_marker(path: Path) -> str | None:
             return "walk-incomplete"
         if entries > WALK_ENTRIES or time.time() - start > WALK_SECONDS:
             return "walk-incomplete"
+    return None
+
+
+def marker_above(*paths) -> str | None:
+    """Why a folder or link on the overflow volume stays: a marker on (or an unreadable) folder above it, there or in home."""
+    for path in paths:
+        above = core.reap_marker_above(str(path), missing_ok=True)
+        if above:
+            return f"retention:{above[0]}"
     return None
 
 
@@ -1058,6 +1067,10 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
         if marker:
             kept.append({"path": str(mirror), "why": f"retention:{marker}"})
             continue
+        above = marker_above(mirror, original)
+        if above:
+            kept.append({"path": str(mirror), "why": above})
+            continue
         stats = tree_stats(mirror)
         try:
             table = table or core.reap_process_table()
@@ -1069,6 +1082,10 @@ def prune_orphans(cfg: dict, statuses: dict, dry_run: bool) -> dict:
             pruned.append({"path": str(mirror), "from": str(original), "bytes": stats["bytes"], "pruned": False})
             continue
         holding = mirror.parent / f".offload-{mirror.name}.pruning"
+        above = marker_above(mirror, original)  # again: the scan and the process probe took time
+        if above:
+            kept.append({"path": str(mirror), "why": above})
+            continue
         try:
             core.reap_receipt({"kind": "offload-prune-plan", "path": str(mirror), "from": str(original), "bytes": stats["bytes"]})
             os.rename(mirror, holding)
@@ -1226,6 +1243,10 @@ def prune_stale_partials(cfg: dict, dry_run: bool, now: float | None = None, qui
         elif pid_str is None and now - changed_entry(info) < quiet_seconds:
             kept.append({"path": str(partial), "why": "recent-partial"})
             continue
+        above = marker_above(partial)
+        if above:
+            kept.append({"path": str(partial), "why": above})
+            continue
         if dry_run:
             pruned.append({"path": str(partial), "bytes": size, "pruned": False})
             continue
@@ -1291,6 +1312,10 @@ def prune_dangling(dry_run: bool = False) -> dict:
             core.reap_holders(str(link), str(link), table)
         except core.ReapRefused as refused:
             kept.append({"path": str(link), "to": target, "why": str(refused)})
+            continue
+        above = marker_above(link)
+        if above:
+            kept.append({"path": str(link), "to": target, "why": above})
             continue
         if dry_run:
             pruned.append({"path": str(link), "to": target, "pruned": False})

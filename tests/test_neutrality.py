@@ -83,14 +83,24 @@ def _shipped_files():
 # Public repository links are installation instructions, not operator configuration.
 PUBLIC_REPO_URL = re.compile(r"https://github\.com/michael-berardi/TrimReaper(?=/|[\s)#?]|$)")
 
+# The README's own release badge and its links to the sibling projects: these exact links, in that file only.
+README_LINKS = re.compile(r"https://img\.shields\.io/github/v/release/michael-berardi/TrimReaper(?=\?)"
+                          r"|\]\(https://github\.com/michael-berardi(?:/(?:smart-build|ultracompress|steak-pi))?\)")
+
+
+def _public(line, readme=False):
+    line = PUBLIC_REPO_URL.sub("", line)
+    return README_LINKS.sub("", line) if readme else line
+
 
 def _scan(pattern):
     hits = []
     for filepath in _shipped_files():
+        readme = filepath == os.path.join(ROOT, "README.md")
         try:
             with open(filepath, "r", encoding="utf-8", errors="replace") as handle:
                 for lineno, line in enumerate(handle, 1):
-                    if pattern.search(PUBLIC_REPO_URL.sub("", line)):
+                    if pattern.search(_public(line, readme)):
                         rel = os.path.relpath(filepath, ROOT)
                         hits.append(f"{rel}:{lineno}: {line.strip()[:120]}")
         except OSError:
@@ -106,6 +116,12 @@ class NeutralityTest(unittest.TestCase):
         for value in (base + "-other", base.replace("github.com", "example.com"),
                       base.replace("TrimReaper", "unrelated"), base + " unrelated Berardi"):
             self.assertIsNotNone(PERSONAL.search(PUBLIC_REPO_URL.sub("", value)))
+
+    def test_readme_link_exception_is_narrow(self):
+        link = "[x](https://github.com/michael-berardi/smart-build)"
+        self.assertIsNone(PERSONAL.search(_public(link, readme=True)))
+        for line, readme in ((link, False), (link.replace("smart-build", "unrelated"), True), (link + " Berardi", True)):
+            self.assertIsNotNone(PERSONAL.search(_public(line, readme)))
 
     def test_private_terms_loader(self):
         with tempfile.TemporaryDirectory() as directory:

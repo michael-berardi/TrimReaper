@@ -177,6 +177,11 @@ older kind, which the engine still reads.
 
 ## Overflow volume
 
+The optional host callback `reap_clone_id(path, ino)` returns the id APFS gives a file's data (`ATTR_CMNEXT_CLONEID`), or `None` when
+there is none or `path` no longer is inode `ino`. With it, sizes count the data of pure clones once; without it, every clone counts in
+full. The engine itself never imports `ctypes`; the standalone host's version (`host.py`) can be copied. It runs in the engine's
+sizing threads, so it must be thread-safe.
+
 The optional host callback `reap_offload_root()` returns `<offload.root>/home` (the overflow volume's mirror of the reap home) or
 None. With it, roots strictly below that folder pass the allowed-root check (it must sit below a mounted volume in /Volumes), and
 a job-cache link whose target is exactly its mirror there is listed as that job's cache folder, expired under the same rules, and

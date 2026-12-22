@@ -255,6 +255,23 @@ class MergedWorktrees(ScratchBase):
         self.assertEqual([r["phase"] for r in records], ["plan", "result"])
         self.assertIn("git-worktree-remove", records[-1]["checks"])
 
+    def test_a_marker_on_the_worktree_or_any_folder_above_it_keeps_the_worktree(self):
+        main, wt = self.worktree()
+        self.quiet()
+        for folder in (wt.parent, self.scratch, self.home):
+            marker = folder / ".ut-retention-release-runtime-rollback"
+            marker.write_bytes(b"")
+            for dry in (True, False):
+                with self.subTest(folder=folder.name, dry=dry):
+                    out = self.regen(dry)
+                    self.assertEqual(out["deleted"], 0, out)
+                    self.assertEqual({(i["reason"], i["retentionFrom"]) for i in self.mine(out)},
+                                     {("retention-preserved:release-runtime-rollback", str(folder))}, out)
+                    self.assertTrue((wt / "node_modules" / "p" / "i.js").exists())
+            marker.unlink()
+        self.regen()
+        self.assertFalse(wt.exists())
+
     def test_never_force_removes_an_unclean_unmerged_unlocked_or_recent_worktree(self):
         main, wt = self.worktree("a/dirty"); (wt / "src" / "f.txt").write_text("dirty\n")
         _, nopush = self.worktree("b/nopush", push=False, branch="b")

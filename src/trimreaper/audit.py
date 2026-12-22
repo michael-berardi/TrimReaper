@@ -64,6 +64,7 @@ def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_
         return out
     device = root.st_dev
     seen_inodes: set[tuple[int, int]] = set()
+    clones = core.ReapClones()
     stack: list[tuple[str, int]] = [(path, 0)]
     while stack:
         if time.monotonic() >= deadline:
@@ -105,7 +106,8 @@ def _bounded_size(path: str, deadline: float, entry_limit: int = PER_ROOT_ENTRY_
                     key = (info.st_dev, info.st_ino)
                     if key not in seen_inodes:
                         seen_inodes.add(key)
-                        out["bytes"] += info.st_blocks * 512
+                        if info.st_blocks and not (stat.S_ISREG(info.st_mode) and clones.counted(info.st_size, info.st_ino, folder, entry.name)):
+                            out["bytes"] += info.st_blocks * 512
                     if stat.S_ISDIR(info.st_mode):
                         stack.append((entry.path, depth + 1))
         except PermissionError:

@@ -232,6 +232,7 @@ class CacheWorktreeOwner(Home):
         from trimreaper import clean
         root = core.reap_cache_root()
         path = str(root / "J-0201" / "wt")
+        (root / "J-0201" / "wt").mkdir(parents=True)  # its parents are read for retention markers
         seen = []
         with mock.patch.object(clean, "clean_jobs_finished", side_effect=lambda ids, p: seen.append(list(ids)) or False), \
                 mock.patch.object(clean, "clean_idle_days", return_value=0.0), \
@@ -242,6 +243,7 @@ class CacheWorktreeOwner(Home):
         self.assertEqual(seen, [["J-0201"]])
         seen.clear()
         other = str(self.home / "dev" / "J-0202" / "wt")  # any other place: an ancestor's name never names the job
+        (self.home / "dev" / "J-0202" / "wt").mkdir(parents=True)
         with mock.patch.object(clean, "clean_jobs_finished", side_effect=lambda ids, p: seen.append(list(ids)) or False), \
                 mock.patch.object(clean, "clean_idle_days", return_value=0.0), \
                 mock.patch.object(clean, "reap_cache_retention", return_value="unmarked"), \
