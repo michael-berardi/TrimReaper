@@ -4,7 +4,7 @@ TrimReaper frees the disk space that coding agents fill up on your Mac. It check
 
 [Website](https://paretocybernetics.com/projects/trimreaper/) · [Guide](docs/guide.md) · [Safety](docs/SAFETY.md) · [Releases](https://github.com/michael-berardi/TrimReaper/releases) · [Changelog](CHANGELOG.md)
 
-Agents make copies of projects, build folders and caches, and rarely clean them up. TrimReaper finds them and checks each one. Is the job finished? Is there unsaved work? Is a program still using it? Only then does it delete, and it writes a receipt for each folder it removes.
+Agents make copies of projects, build folders and caches, and rarely clean them up. One day your disk is full, and you do not dare to delete anything because some of it may be unsaved work. TrimReaper finds the leftovers and checks each one. Is the job finished? Is there unsaved work? Is a program still using it? Only then does it delete, and it writes a receipt for each folder it removes.
 
 ## Install
 
