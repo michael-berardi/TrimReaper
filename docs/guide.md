@@ -1,0 +1,101 @@
+# TrimReaper guide
+
+The details behind the [README](../README.md).
+
+## Install
+
+Requires macOS, Python 3.10 or newer, `git`, `lsof` and `ps`. If needed, install Python
+with `brew install python` or from [python.org](https://www.python.org/downloads/).
+
+```sh
+curl -fsSL https://github.com/michael-berardi/TrimReaper/releases/latest/download/install.sh | sh
+```
+
+The installer verifies the release wheel's SHA-256, installs into `~/.trimreaper`, and
+puts the command in `~/.local/bin`. It needs no sudo and changes no shell profiles.
+Follow its PATH hint if needed. Re-run to upgrade; set `TRIMREAPER_VERSION=0.20.0` on the
+installer process to pin a release. Linux and Windows are not supported.
+
+Installer overrides: `TRIMREAPER_HOME` (install directory) and `TRIMREAPER_BIN_DIR`
+(command directory). Set them only for installation: at runtime, `TRIMREAPER_HOME`
+means the home folder TrimReaper may clean. Remove the default installation by deleting
+`~/.trimreaper` and `~/.local/bin/trimreaper`, then its update cache `~/Library/Caches/trimreaper`
+and state folder `~/.local/state/trimreaper`.
+
+### From source
+
+From a checkout, no installation or runtime dependencies are needed:
+
+```sh
+PYTHONPATH=src python3 -m trimreaper --help
+```
+
+## First use
+
+Preview cleanup without registering jobs:
+
+```sh
+trimreaper audit              # bounded top-down disk hog diagnostic (APFS purgeable, snapshots, VM disks, coverage)
+trimreaper clean --dry-run
+trimreaper clean --only npm,worktrees --dry-run
+trimreaper clean --only swift-module-caches --dry-run
+trimreaper clean --only project-dependencies --exact-path "$HOME/dev/example/node_modules" --dry-run
+trimreaper offload prune-dangling --dry-run
+```
+
+Review the kept items and their reasons. Remove `--dry-run` only when ready to delete.
+`clean` may escalate to shorter idle windows and archive unsaved work when routine cleanup
+cannot reach its disk-space goal. Add `--no-escalate` to stay with routine rules.
+Models, Docker's disk image and local snapshots are reported, not removed.
+
+For job-specific cleanup, give each clone the job number in its name:
+
+```sh
+trimreaper job add J-0042 --cwd /path/to/code/myapp-j0042 --title "Fix login form"
+trimreaper job status J-0042 done
+trimreaper status --items
+# After the 15-minute settling window:
+trimreaper reap --job J-0042 --dry-run
+```
+
+The clone must be inside a configured `cloneBases` root. Configure that before registering
+jobs; the example path above is a placeholder. `status --items` is a read-only audit.
+`tick` runs one scheduled pass; `schedule install` installs a launchd schedule every 30 minutes.
+
+## Configuration and retention
+
+Settings live in `~/.config/trimreaper/config.json`, or the file named by `TRIMREAPER_CONFIG`:
+
+```json
+{
+  "cloneBases": [{"path": "/path/to/code"}],
+  "policy": {"cloneExpiryDays": 3, "evidenceExpiryDays": 14}
+}
+```
+
+Use `trimreaper config` to inspect effective settings and
+`trimreaper policy-set evidenceExpiryDays=7` to change one policy value.
+Scratch cleanup is off until `scratchRoot` is configured. Retention and protected-name
+exceptions are documented in the [cleanup reference](USAGE.md); do not assume a
+marker or an archive keeps data forever. Customer and release/runtime/rollback markers
+preserve folders; `disposable` permits removal subject to the other checks.
+
+Operational commands print JSON. Exit codes: `0` completed (kept folders are not errors),
+`2` refused or failed, `3` partial pass or reported errors. Help and version output are text.
+A busy cleanup lock reports that its holder and age are unknown; retry after it is released. A stopped cleanup may require receipt review and [owner acknowledgment](SAFETY.md#acknowledging-a-stopped-run).
+
+## MCP
+
+```sh
+claude mcp add trimreaper -- trimreaper mcp
+```
+
+For other stdio MCP clients:
+
+```json
+{"mcpServers": {"trimreaper": {"command": "trimreaper", "args": ["mcp"]}}}
+```
+
+Tools: `job_add`, `job_status`, `job_list`, `reap_status`, `reap`, `clean`, `mark`, `audit`.
+`reap` and `clean` default to dry runs; deletion requires `"dryRun": false`.
+Policy changes, scheduling and owner acknowledgment stay on the CLI.
