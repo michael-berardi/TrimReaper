@@ -2329,12 +2329,14 @@ CLEAN_CLONE_START_WINDOW_SECONDS = 120
 
 def clean_proc_start_epoch(pid: str) -> float | None:
     """Process start time in Unix seconds via `ps -o lstart=` in UTC, or None if unavailable."""
-    import calendar
     code, out = reap_probe(["ps", "-o", "lstart=", "-p", str(pid)], 5, {**os.environ, "TZ": "UTC", "LC_ALL": "C"})
     if code != 0 or not out.strip():
         return None
     try:
-        return float(calendar.timegm(time.strptime(out.strip(), "%a %b %d %H:%M:%S %Y")))
+        at = time.strptime(out.strip(), "%a %b %d %H:%M:%S %Y")  # UTC: calendar.timegm, which this block may not import
+        year = at.tm_year
+        days = 365 * (year - 1970) + (year - 1969) // 4 - (year - 1901) // 100 + (year - 1601) // 400 + at.tm_yday - 1
+        return float(days * 86400 + at.tm_hour * 3600 + at.tm_min * 60 + at.tm_sec)
     except ValueError:
         return None
 

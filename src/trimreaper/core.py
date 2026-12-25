@@ -431,6 +431,8 @@ AGENT_SCRATCH_IDLE_MAX_ENTRIES = 3000000  # entries one folder's idle walk may l
 AGENT_SCRATCH_IDLE_MAX_BYTES = 0          # bytes one folder's idle walk may see; 0 = no byte bound (bytes bound no work)
 AGENT_SCRATCH_IDLE_SECONDS = 60           # wall-clock budget of one folder's idle walk; past it the walk stops and says so
 AGENT_SCRATCH_LIST_SECONDS = 20           # the whole listing of the agent-scratch root may spend this long proving folders
+AGENT_SCRATCH_FILES_BATCH = 100       # loose files of the root judged against one fresh look at the running programs
+AGENT_SCRATCH_FILES_SECONDS = 60      # no further batch begins after this
 AGENT_SCRATCH_TICK_SECONDS = 3600     # the tick sweeps agent scratch at most hourly
 AGENT_SCRATCH_CURSOR = "reaper:agent-scratch-cursor"   # meta: the last folder the listing proved; the next pass starts after it and wraps
 AGENT_SCRATCH_PROOFS = "reaper:agent-scratch-proofs"   # meta: per-folder idle proofs keyed by (device, inode, ctime) of the folder
@@ -9983,6 +9985,114 @@ def reap_scratch_regen(dry_run: bool) -> dict:
     return out
 
 
+def reap_scratch_files_due(root: str) -> tuple[list[dict], dict]:
+    """The plain files lying directly in the agent-scratch root that nothing changed for evidenceExpiryDays, oldest first, and a
+    count of all of them. Names and lstat only. Never a link, a hidden file (the root's own markers), a protected name or a file
+    of another user."""
+    report = {"files": 0, "due": 0, "bytes": 0}
+    days = evidence_expiry_days(reap_policy())
+    due = []
+    try:
+        reap_vet_root(root)
+        if reap_cache_retention(root) not in ("unmarked", REAP_DISPOSABLE):
+            return [], report  # a marker on the root keeps what lies in it
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or reap_protected(entry.name):
+                    continue
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    continue
+                report["files"] += 1
+                if days and reap_scratch_changed(info) < now() - days * 86400:
+                    due.append({"name": entry.name, "path": os.path.join(root, entry.name), "changed": reap_scratch_changed(info),
+                                "bytes": info.st_blocks * 512 if info.st_nlink == 1 else 0,
+                                "identity": (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)})
+    except FileNotFoundError:
+        return [], report
+    report.update(due=len(due), bytes=sum(f["bytes"] for f in due))
+    return sorted(due, key=lambda f: (f["changed"], f["name"])), report
+
+
+def reap_scratch_file_claims() -> dict:
+    """Path -> the unfinished job that declares exactly that file. A claim on the scratch root itself names no file in it."""
+    try:
+        with db() as conn:
+            jobs = rows(conn, "SELECT * FROM jobs WHERE status NOT IN ('done','failed','cancelled')")
+        return {reap_fold(path): f"{job['id']}({job['status']})" for job in jobs for path in reap_declared_paths(job)}
+    except (sqlite3.Error, OSError, HostError, ValueError) as error:
+        raise ReapRefused("job-state-unreadable") from error
+
+
+def reap_scratch_files(dry_run: bool) -> dict:
+    """Loose files in the agent-scratch root expire like the folders beside them: quiet for evidenceExpiryDays, claimed by no
+    unfinished job, open in no process and named by none. The folder sweep lists folders only, so a log or script an agent put
+    directly in the root was kept for good. Files go in batches that share one fresh look at the running programs; each file's
+    identity is checked again right before it goes, and a removal is written to the receipts before it starts."""
+    root = reap_canon(reap_agent_scratch_root())
+    due, report = reap_scratch_files_due(root)
+    out = {**report, "deleted": 0, "reclaimedBytes": 0, "kept": []}
+    if not due:
+        return out
+    if dry_run:
+        return reap_scratch_files_pass(root, due, out, None)
+    with reap_cleanup_owner("agent-scratch-files"):
+        return reap_scratch_files_pass(root, due, out, uuid.uuid4().hex[:12])
+
+
+def reap_scratch_files_pass(root: str, due: list[dict], out: dict, run: str | None) -> dict:
+    deadline = time.monotonic() + AGENT_SCRATCH_FILES_SECONDS
+    dfd = reap_open_nofollow(root)
+    try:
+        for start in range(0, len(due), AGENT_SCRATCH_FILES_BATCH):
+            if time.monotonic() >= deadline:
+                out["waiting"] = len(due) - start  # the next pass goes on with them
+                break
+            claims, table, ready = reap_scratch_file_claims(), reap_process_table(), []
+            for item in due[start:start + AGENT_SCRATCH_FILES_BATCH]:
+                try:
+                    claim = claims.get(reap_fold(item["path"]))
+                    if claim:
+                        raise ReapRefused("claimed-by:" + claim)
+                    reap_holders(item["path"], item["path"], table)
+                    ready.append(item)
+                except ReapRefused as refusal:
+                    out["kept"].append({"path": item["path"], "reason": str(refusal)})
+            if run is None:
+                out["wouldDelete"] = out.get("wouldDelete", 0) + len(ready)
+                continue
+            if not ready:
+                continue
+            reap_receipt({"phase": "plan", "run": run, "class": "agent-scratch-file", "path": root, "files": [f["name"] for f in ready],
+                          "bytes": sum(f["bytes"] for f in ready)})
+            gone, freed = [], 0
+            try:
+                for item in ready:
+                    try:
+                        info = os.stat(item["name"], dir_fd=dfd, follow_symlinks=False)
+                        if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != item["identity"]:
+                            raise ReapRefused("changed-since-listed")
+                        os.unlink(item["name"], dir_fd=dfd)
+                    except FileNotFoundError:
+                        continue  # it ended by itself
+                    except (ReapRefused, OSError) as refusal:
+                        out["kept"].append({"path": item["path"], "reason": str(refusal) if isinstance(refusal, ReapRefused) else reap_named(refusal)})
+                        continue
+                    gone.append(item["name"])
+                    freed += item["bytes"]
+            finally:
+                out["deleted"] += len(gone)
+                out["reclaimedBytes"] += freed
+                reap_receipt({"phase": "result", "run": run, "class": "agent-scratch-file", "path": root, "outcome": "deleted",
+                              "removed": len(gone), "files": gone, "bytes": freed})
+    finally:
+        os.close(dfd)
+    return out
+
+
 def reap_agent_scratch(dry_run: bool, items: list[dict] | None = None) -> dict:
     """One bounded discovery pass followed by a sweep that visits every folder it listed. A tick passes its listed items.
 
@@ -9990,6 +10100,7 @@ def reap_agent_scratch(dry_run: bool, items: list[dict] | None = None) -> dict:
     sweep does reach gets its own per-folder budget, so a folder behind a slow or expensive sibling is never starved by
     the pass that asked for it."""
     mode, ctx = ("dry-run" if dry_run else "delete"), {"run": uuid.uuid4().hex[:12]}
+    files = reap_scratch_files(dry_run) if items is None else None  # the tick sweeps the loose files itself
     if items is None:
         if dry_run:
             items = reap_agent_scratch_items(time.monotonic() + AGENT_SCRATCH_LIST_SECONDS)
@@ -10005,6 +10116,8 @@ def reap_agent_scratch(dry_run: bool, items: list[dict] | None = None) -> dict:
     out.update(reap_summarize(done, ctx))
     if getattr(items, "report", None):
         out["listing"] = dict(items.report)  # the cursor the next pass starts after, and how many folders remain unproved
+    if files is not None:
+        out["looseFiles"] = files
     return out
 
 
@@ -10078,6 +10191,11 @@ def reap_agent_scratch_tick(conn, actions: list, errors: list) -> None:
         if expired["deleted"]:
             log_event(conn, "archive.expired", None, "tick", {"reclaimedBytes": expired["reclaimedBytes"], "deleted": expired["deleted"]})
             actions.append({"did": "expired-archives", "items": expired["deleted"], "bytes": expired["reclaimedBytes"]})
+    if reap_scratch_files_due(reap_canon(reap_agent_scratch_root()))[0]:  # idle ticks take no cleanup lease
+        files = reap_scratch_files(False)
+        if files["deleted"]:
+            log_event(conn, "agent-scratch.files_expired", None, "tick", {"reclaimedBytes": files["reclaimedBytes"], "deleted": files["deleted"]})
+            actions.append({"did": "expired-scratch-files", "items": files["deleted"], "bytes": files["reclaimedBytes"]})
     items = reap_agent_scratch_listing(conn)
     if not any(i["retention"] == REAP_DISPOSABLE for i in items):
         return  # idle ticks take no cleanup lease and grow no journal
@@ -10839,6 +10957,7 @@ def reap_audit_inner(only: str | None, limit: int, include_items: bool, budget: 
             "releases": {"installed": releases["installed"], "rollback": releases["rollback"], "candidates": release_rows},
             "agentScratch": scratch_rows if include_items else len(scratch_rows),
             "agentScratchListing": scratch_report,
+            "agentScratchFiles": reap_scratch_files_due(reap_canon(reap_agent_scratch_root()))[1],
             "incomplete": incomplete}
 
 

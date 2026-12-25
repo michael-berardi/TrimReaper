@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.7 (2026-12-25)
+
+- **Loose files in the scratch folder expire too.** The scratch sweep looked only at folders, so a log, script or note an agent put directly in `scratchRoot` stayed for good: one machine held 164 of them, the oldest 60 days old. They now go once nothing changed them for `evidenceExpiryDays`, the same window as the folders beside them, on every hourly scratch sweep and with `reap --scratch`. A file stays while a process has it open or names it, while an unfinished job declares it, or when it changes after it was listed. Links, hidden files, protected names (`.env*` and the like) and other users' files are never taken, and a retention marker on the scratch folder itself keeps them all. `status` reports the count as `agentScratchFiles`.
+- **The clean pass can be embedded again.** 0.31.6 put an `import` inside the block that a host program copies byte for byte, which the embedding contract forbids. The UTC conversion it was for is now plain arithmetic.
+
 ## 0.31.6 (2026-12-25)
 
 - **Browser code-sign clones no longer pin unrelated siblings or overstate shared APFS blocks.** When macOS hard-links a running browser executable into its code-sign clones, `lsof` can attribute the live `txt` handle to any sibling clone. TrimReaper now ignores a mapped `txt` handle on a `browser-clones` entry only when the inode has links outside that clone, the process start time (read in UTC via `TZ=UTC LC_ALL=C` to avoid DST ambiguity) is clearly outside ±120 seconds of the clone's birth/mtime, and no command line names the clone's suffix; unreadable entries and links confined to the clone still fail closed. On Darwin, `browser-clones` sizing now uses a conservative private-bytes lower bound via `ATTR_CMNEXT_PRIVATESIZE` (skipping hard-linked files and failing incomplete on errors or cross-device entries).

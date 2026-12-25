@@ -140,6 +140,10 @@ on hand can re-derive.
 
 ## Agent scratch: the idle proof
 
+Plain files lying directly in `scratchRoot` follow the same window: the later of mtime and ctime must be older than
+`evidenceExpiryDays`. They are removed in batches after one fresh look at the running programs; each file's identity, size
+and times are compared again right before the unlink, and the plan is in the receipts before the first file goes.
+
 An agent-scratch folder (`scratchRoot/<task>`) is disposable only when its own idle proof says so: nothing in it changed
 within `evidenceExpiryDays`. A marker decides as it does everywhere else: a folder marked `disposable` is disposable
 whatever the proof says (every other gate - claims, protected leaves, git, locks - still runs), and a folder marked
