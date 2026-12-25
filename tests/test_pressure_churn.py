@@ -205,6 +205,7 @@ class Pressure(Home):
         # Fail before any default action if the fixture could enumerate real temp/session roots.
         self.assertEqual(clean.clean_leftover_roots(), [])
         self.assertEqual(clean.clean_temp_roots(), [])
+        self.assertEqual(clean.clean_clone_roots(), [])
         with clean.reap_locks([self.lock], create=False), mock.patch.object(clean, "clean_dedupe", return_value={}), \
                 mock.patch.object(clean, "clean_compress", return_value={}):
             for options in ([], ["--steady"], ["--only", "project-dependencies"], ["--only", "tagged-caches"]):

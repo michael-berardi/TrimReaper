@@ -2324,6 +2324,100 @@ def clean_exact_identity(path: str) -> tuple:
     return info.st_dev, info.st_ino, info.st_ctime_ns
 
 
+CLEAN_CLONE_START_WINDOW_SECONDS = 120
+
+
+def clean_proc_start_epoch(pid: str) -> float | None:
+    """Process start time in Unix seconds via `ps -o lstart=` in UTC, or None if unavailable."""
+    import calendar
+    code, out = reap_probe(["ps", "-o", "lstart=", "-p", str(pid)], 5, {**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+    if code != 0 or not out.strip():
+        return None
+    try:
+        return float(calendar.timegm(time.strptime(out.strip(), "%a %b %d %H:%M:%S %Y")))
+    except ValueError:
+        return None
+
+
+def clean_links_inside_tree(root: str, target_dev: int, target_ino: int) -> int:
+    """Count regular-file entries inside `root` referencing `(target_dev, target_ino)`."""
+    count = 0
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                for de in it:
+                    try:
+                        st = de.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        return count + 10**9  # fail closed if unreadable
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(de.path)
+                    elif stat.S_ISREG(st.st_mode) and st.st_dev == target_dev and st.st_ino == target_ino:
+                        count += 1
+        except OSError:
+            return count + 10**9  # fail closed if unreadable
+    return count
+
+
+def clean_browser_clone_holders(path: str, table: dict | None = None) -> None:
+    """Holder check for browser code-sign clones.
+
+    macOS hard-links the app binary into every clone, so `lsof` may report a running browser's `txt` handle under
+    any sibling clone path. A `txt` handle is ignored only when:
+    1. A link to that inode exists outside `path` (`st_nlink > links_inside`).
+    2. The process start time is readable and outside ±120 s of the clone's birth/mtime.
+    3. No running command line names this clone's suffix.
+    Every other handle (`cwd`, data fds, single-link `txt`, unverified start time) keeps the clone.
+    """
+    if table is None:
+        code, out = reap_probe(["lsof", "-n", "-P", "-Fp", "--", path], 30)
+        if code not in (0, 1):
+            raise ReapRefused(f"probe-failed:lsof:{code}")
+        if out.strip():
+            raise ReapRefused("in-use:target-open:pid " + ",".join(sorted({line[1:] for line in out.splitlines() if line.startswith("p")})[:5]))
+        table = reap_process_table()
+    folded = reap_fold(path)
+    folded_prefix = folded.rstrip("/") + "/"
+    base = os.path.basename(path.rstrip("/"))
+    suffix = base.removeprefix("code_sign_clone.") if base.startswith("code_sign_clone.") else ""
+    if len(suffix) >= 4:
+        suffix_fold = reap_fold(suffix)
+        for pid, cmd_text, cmd_fold in table.get("commandsFolded") or [(p, c, reap_fold(c)) for p, c in table.get("commands", ())]:
+            if suffix_fold in cmd_fold:
+                raise ReapRefused(f"in-use:command-line:{pid}({os.path.basename(cmd_text.split()[0]) if cmd_text.split() else '?'})")
+    try:
+        clone_st = os.lstat(path)
+    except OSError:
+        reap_holders(path, path, table)
+        return
+    clone_birth = getattr(clone_st, "st_birthtime", None) or clone_st.st_mtime
+    proc_starts: dict[str, float | None] = {}
+    kept_files, kept_folded = [], []
+    raw_files = table.get("files") or []
+    for pid, command, fd, name in raw_files:
+        nf = reap_fold(reap_private_alias(name))
+        if (nf == folded or nf.startswith(folded_prefix)) and fd == "txt":
+            try:
+                st = os.lstat(name)
+            except OSError:
+                st = None
+            if st is not None and stat.S_ISREG(st.st_mode) and st.st_nlink > 1:
+                if clean_links_inside_tree(path, st.st_dev, st.st_ino) < st.st_nlink:
+                    if pid not in proc_starts:
+                        proc_starts[pid] = clean_proc_start_epoch(pid)
+                    started = proc_starts[pid]
+                    if started is not None and abs(started - clone_birth) > CLEAN_CLONE_START_WINDOW_SECONDS:
+                        continue  # provably linked outside this clone and process did not launch with it
+        kept_files.append((pid, command, fd, name))
+        kept_folded.append((pid, command, fd, nf))
+    filtered = {**table, "files": kept_files, "filesFolded": kept_folded}
+    reap_holders(path, path, filtered)
+
+
 def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | None = None) -> None:
     path, kind = entry["path"], entry["name"]
     is_fresh = (table is None) if fresh is None else fresh
@@ -2425,7 +2519,11 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
         builds = clean_browser_builds(entry["root"])
         if not any(browser == entry["browser"] and build > entry["build"] for _, browser, build in builds):
             raise ReapRefused("newest-browser-build")
-    reap_holders(entry.get("target", path), entry.get("target", path), table)
+    target = entry.get("target", path)
+    if kind == "browser-clones":
+        clean_browser_clone_holders(target, table)
+    else:
+        reap_holders(target, target, table)
 
 
 def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> list[dict]:
@@ -4078,11 +4176,62 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
     return entries
 
 
+def clean_clone_private_size(path: str, seconds: float) -> dict | None:
+    """Conservative lower bound on private bytes unique to one macOS code-sign clone directory.
+
+    Skips hard-linked files and excludes extents shared with the live app bundle or sibling clones (so two siblings
+    sharing data only with each other report 0 individually). Returns None on non-Darwin or when private-extent
+    accounting is unavailable so callers fall back to standard metadata sizing.
+    """
+    if os.uname().sysname != "Darwin":
+        return None
+    try:
+        root_dev = os.lstat(path).st_dev
+    except OSError as error:
+        return {"bytes": None, "complete": False, "reason": clean_os_refusal(error)}
+    deadline = time.monotonic() + seconds
+    total = 0
+    seen_any = False
+    stack = [path]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                for de in it:
+                    if time.monotonic() >= deadline:
+                        return {"bytes": total, "complete": False, "reason": "size-time-limit"}
+                    try:
+                        info = de.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    except OSError as error:
+                        return {"bytes": total if seen_any else None, "complete": False, "reason": clean_os_refusal(error)}
+                    if info.st_dev != root_dev:
+                        return {"bytes": total if seen_any else None, "complete": False, "reason": "cross-device"}
+                    if stat.S_ISDIR(info.st_mode):
+                        stack.append(de.path)
+                    elif stat.S_ISREG(info.st_mode):
+                        if info.st_nlink > 1:
+                            continue  # hard-linked into the live app bundle or sibling clone
+                        priv = clean_dedupe_private_bytes(de.path)
+                        if priv is None:
+                            return None  # fall back to standard metadata sizing
+                        seen_any = True
+                        total += max(0, priv)
+        except OSError as error:
+            return {"bytes": total if seen_any else None, "complete": False, "reason": clean_os_refusal(error)}
+    return {"bytes": total, "complete": True, "reason": None}
+
+
 def clean_size_all(entries: list[dict], shared: ReapReport | None = None) -> None:
     """Size every entry; what its own paths share counts once in it, and `shared` learns what the entries share with each other."""
     jobs = [(entry, path, clones) for entry in entries for clones in (ReapClones(shared, clean_entry_key(entry)) if shared else ReapClones(),) for path in entry["paths"]]
     def size_one(job):
         try:
+            if job[0].get("name") == "browser-clones":
+                priv = clean_clone_private_size(job[1], CLEAN_SIZE_SECONDS)
+                if priv is not None:
+                    return priv
             return reap_metadata_size(job[1], CLEAN_SIZE_SECONDS, templates=job[0].get("templates") or frozenset(), clones=job[2])
         except OSError as error:
             return {"bytes": None, "complete": False, "reason": clean_os_refusal(error)}
@@ -5926,6 +6075,11 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min
                         or info.st_uid != os.getuid() or info.st_size < floor
                         or flags & (CLEAN_UF_COMPRESSED | CLEAN_LOCKED_FLAGS) or reap_scratch_changed(info) > cutoff):
                     continue
+                allocated = getattr(info, "st_blocks", 0) * 512
+                if allocated > 0 and os.uname().sysname == "Darwin":
+                    priv = clean_dedupe_private_bytes(full)
+                    if isinstance(priv, int) and priv < allocated:
+                        continue  # compressing a shared APFS clone allocates new blocks instead of freeing them
                 yield full, info
 
 
@@ -6313,11 +6467,14 @@ def clean_auto(conn, policy: dict, actions: list, errors: list, event=None) -> N
     after = out.get("diskAfter")
     freed = after["freeBytes"] - disk["freeBytes"] if after and disk else None
     removed = out["summary"].get("removedBytes")  # None: the pass did not say, which is not "nothing" (no quiet wait)
-    save(after, out["goalMet"], removed, incomplete=clean_pass_incomplete(out))
+    incomplete = clean_pass_incomplete(out)
+    goal_unreachable_now = (not incomplete) and (out["goalMet"] is False) and (removed == 0) and (not out["summary"].get("done"))
+    save(after, out["goalMet"], removed, incomplete=incomplete)
     actions.append({"did": "cleaned-at-disk-pressure", "reason": reason, "usedPercent": clean_occupancy(disk, policy.get("cleanToPercent", 80))["usedPercent"],
                     "atPercent": policy.get("cleanAtPercent", 85), "toPercent": policy.get("cleanToPercent", 80),
                     "goalMet": out["goalMet"], "remainingBytes": out["remainingBytes"],
-                    "done": out["summary"]["done"], "freedBytes": freed, "removedBytes": removed or 0,
+                    "done": out["summary"]["done"], "freedBytes": freed, "volumeFreeDeltaBytes": freed, "removedBytes": removed or 0,
+                    **({"goalUnreachableNow": True} if goal_unreachable_now else {}),
                     "rungs": [{k: r[k] for k in ("name", "done", "removedBytes", "goalMet")} for r in out.get("rungs", [])],
                     "topBlockers": out.get("topBlockers", [])[:5], **({"nextRung": out["nextRung"]} if "nextRung" in out else {})})
     errors.extend(out["errors"])

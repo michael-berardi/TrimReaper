@@ -53,6 +53,7 @@ class Home(unittest.TestCase):
                       # Session leftovers have their own host roots independent of HOME and clean_temp_roots.
                       mock.patch.object(clean, "clean_leftover_roots", lambda: []),
                       mock.patch.object(clean, "clean_temp_roots", lambda hours=None: []),
+                      mock.patch.object(clean, "clean_clone_roots", lambda: []),
                       mock.patch.object(clean, "clean_darwin_cache_dir", lambda: None),
                       mock.patch.object(clean, "clean_swap_report", lambda errors: None),
                       mock.patch.object(clean, "disk_state", lambda: {"path": str(self.tmp), "usedPercent": 50, "freeBytes": 10 ** 12})):

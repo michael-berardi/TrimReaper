@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.31.6 (2026-12-25)
+
+- **Browser code-sign clones no longer pin unrelated siblings or overstate shared APFS blocks.** When macOS hard-links a running browser executable into its code-sign clones, `lsof` can attribute the live `txt` handle to any sibling clone. TrimReaper now ignores a mapped `txt` handle on a `browser-clones` entry only when the inode has links outside that clone, the process start time (read in UTC via `TZ=UTC LC_ALL=C` to avoid DST ambiguity) is clearly outside ±120 seconds of the clone's birth/mtime, and no command line names the clone's suffix; unreadable entries and links confined to the clone still fail closed. On Darwin, `browser-clones` sizing now uses a conservative private-bytes lower bound via `ATTR_CMNEXT_PRIVATESIZE` (skipping hard-linked files and failing incomplete on errors or cross-device entries).
+- **Log compression skips APFS-shared files.** On Darwin, `clean_compress_candidates` skips files whose private bytes are strictly below allocated blocks so compressing a clone cannot break sharing and increase disk usage.
+- **Clearer disk-pressure reporting.** Automatic pressure passes now include `volumeFreeDeltaBytes` (same value as `freedBytes`, documenting that it reflects whole-volume free-space movement including concurrent writers) and set `goalUnreachableNow: true` only when a completed pass misses the goal with `removedBytes == 0`, `goalMet is False`, and `done == 0`.
+- **Test isolation fix.** `Home` now isolates `clean_clone_roots` so running the test suite on macOS never scans or deletes real host browser code-sign clones.
+
 ## 0.31.5 (2026-12-22)
 
 - **A file that ended by itself is no error.** On a busy Mac a pass exited 3 and named a few compiler and agent files in the temp folder as `missing:FileNotFoundError:ENOENT`: they were listed and had ended before TrimReaper looked at them. What is gone by then is done. A file or folder that is there and cannot be read is still an error.
