@@ -1,10 +1,19 @@
 # TrimReaper
 
-TrimReaper frees the disk space that coding agents fill up on your Mac. It checks for unsaved work and files in use before it deletes anything.
+Take back the Mac disk space your coding agents leave behind. Preview every cleanup, with checks for unsaved work and files in use.
+
+**Each plan shows what goes, what stays and why. Each removed folder gets a receipt.**
 
 [Website](https://paretocybernetics.com/projects/trimreaper/) · [Guide](docs/guide.md) · [Safety](docs/SAFETY.md) · [Releases](https://github.com/michael-berardi/TrimReaper/releases) · [Changelog](CHANGELOG.md)
 
-Agents make copies of projects, build folders and caches, and rarely clean them up. One day your disk is full, and you do not dare to delete anything because some of it may be unsaved work. TrimReaper finds the leftovers and checks each one. Is the job finished? Is there unsaved work? Is a program still using it? Only then does it delete, and it writes a receipt for each folder it removes.
+## Why TrimReaper
+
+Agents copy projects, fill build folders and caches, and rarely clean up. When the disk is full, deleting by hand risks work you have not saved.
+
+- **Unsaved work is guarded.** Git is checked first. When escalation must remove a dirty folder, it is archived and the archive verified before deletion.
+- **Live work is left alone.** Running processes and open files are checked again right before removal.
+- **Big things stay yours.** AI models, Docker's disk and system snapshots are reported, never deleted.
+- **Agents preview by default.** Over MCP, they delete only when they ask to.
 
 ## Install
 
@@ -23,32 +32,36 @@ trimreaper audit
 trimreaper clean --dry-run --no-escalate
 ```
 
-The preview shows what would go, what would stay and why. When you agree with it, run it for real:
+The preview lists what would go, what would stay and why. When you agree, run it for real:
 
 ```sh
 trimreaper clean --no-escalate
 ```
 
-Without `--no-escalate`, TrimReaper may go further when space is still short. It then removes newer leftovers and archives unsaved work before deleting the folder.
+Without `--no-escalate`, TrimReaper may go further when space is still short: it removes newer leftovers and archives unsaved work before deleting its folder.
 
-## What it does
+## What you can do
 
-- **Cleans up after jobs.** Give each agent job a number, and TrimReaper can remove its copies some time after the job is done. [How jobs work](docs/guide.md#first-use)
-- **Protects unsaved work.** It checks Git first. If a folder with unsaved work has to go, it is archived and the archive is checked.
-- **Leaves the big things to you.** AI models, Docker's disk and system snapshots are reported, never deleted.
-- **Works with agents.** Agents can use it through MCP, a common way to connect tools. They get a preview unless they ask to delete. [Set it up](docs/guide.md#mcp)
-- **Can run on a schedule.** Read about [its limits](docs/SAFETY.md) before you turn that on.
+- Give each agent job a number and clean up its copies after it finishes. [How jobs work](docs/guide.md#first-use)
+- Connect agents through MCP, a common way to plug in tools. [Set it up](docs/guide.md#mcp)
+- Restore archived work. [Cleanup rules and restoring](docs/USAGE.md)
+- Run cleanups on a schedule, after reading [the safety limits](docs/SAFETY.md).
+- Embed the clean pass in your own program. [Contract](docs/EMBEDDING.md)
+
+## Compatibility and limitations
+
+TrimReaper is for macOS. Free-space figures reflect the whole disk, including other programs writing at the same time, and a space goal can be out of reach when nothing eligible is left.
 
 ## Privacy
 
-- There is no telemetry. TrimReaper works on your Mac.
+- No telemetry. TrimReaper works on your Mac.
 - In a terminal, it checks for a new version at most once a day. Set `TRIMREAPER_NO_UPDATE_CHECK=1` to turn that off.
-- Settings, receipts and archives of unsaved work stay on your Mac. Scheduled cleanups remove receipts, and most archives of old jobs, after 30 days.
+- Settings, receipts and archives stay local. Scheduled cleanups remove receipts, and most archives of old jobs, after 30 days.
 - [PRIVACY.md](PRIVACY.md) lists every file and how to remove it.
 
 ## More
 
-[Cleanup rules and restoring archives](docs/USAGE.md) · [Settings](docs/CONFIGURATION.md) · [Updates](docs/updates.md) · [Use it in your own program](docs/EMBEDDING.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+[Settings](docs/CONFIGURATION.md) · [Updates](docs/updates.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 
 ## License
 
