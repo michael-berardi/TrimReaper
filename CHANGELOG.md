@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.32.0 (2026-12-27)
+
+- **Clack and Linack caches stay small.** The clean pass runs `clack cache gc --max-size 1G` once the cache holds 1 GiB, and `linack gc --all` from 256 MiB. A running tool, an open cache file, a protected name or a failed check keeps the cache. A Clack without `--max-size` gets the plain `clack cache gc`. While the tool is installed its cache folder is never removed whole.
+- **A dry run ends on time.** `trimreaper clean --dry-run` stops after 45 seconds, or `--budget SECONDS`, and says `incomplete` or `truncated` with what it did not reach. It never lists a folder it could not check in time. On a full disk it had run for many minutes.
+- **`.cloudflare` build output goes too.** It is treated like `.open-next`: only git-ignored, tracked-free output beside its package goes, and a folder holding a protected name (`.env*`, `.dev.vars*`, `.wrangler`, `.vercel`) stays whole.
+
 ## 0.31.7 (2026-12-25)
 
 - **Loose files in the scratch folder expire too.** The scratch sweep looked only at folders, so a log, script or note an agent put directly in `scratchRoot` stayed for good: one machine held 164 of them, the oldest 60 days old. They now go once nothing changed them for `evidenceExpiryDays`, the same window as the folders beside them, on every hourly scratch sweep and with `reap --scratch`. A file stays while a process has it open or names it, while an unfinished job declares it, or when it changes after it was listed. Links, hidden files, protected names (`.env*` and the like) and other users' files are never taken, and a retention marker on the scratch folder itself keeps them all. `status` reports the count as `agentScratchFiles`.
