@@ -62,7 +62,7 @@ REAP_TICK_JOBS_PRESSURE = 8           # ... while the disk is at or above diskWa
 REAP_SIZE_TTL = 6 * 3600              # a job folder's recorded size is re-measured after this long
 REAP_SIZE_MEASURE_SECONDS = 20        # wall-clock budget for measuring unmeasured job folders in one tick
 REAP_TICK_SECONDS = 60                # wall-clock budget of one tick's reaping
-REAP_REGENERABLE = ("node_modules", ".next", ".open-next", "target", ".turbo", ".astro", "dist")
+REAP_REGENERABLE = ("node_modules", ".next", ".open-next", ".cloudflare", "target", ".turbo", ".astro", "dist")
 # Protected names are leaves the reaper NEVER enters (discovery, checks or removal): there is no carve-out below them (not
 # .wrangler/tmp, not .vercel/output). An output that holds one anywhere is preserved whole.
 REAP_PROTECTED_ROOTS = (".wrangler", ".vercel")        # local D1/KV/R2 state, the Vercel project link, env copies
@@ -77,7 +77,7 @@ REAP_MARKER_PREFIX = ".ut-retention-"                  # every candidate is disp
 # (Cargo, uv and ruff write one); (3) an unmarked job cache folder once its job finished evidenceExpiryDays ago, the same window
 # the operator set for screenshots and logs. Any retention marker (evidence, customer, release...) still wins, a marker in
 # the job folder preserves the whole job unless it is disposable, and `protected-archive` is never derived.
-REAP_DERIVED_KINDS = ("node_modules", ".next", ".open-next", ".turbo", ".astro", "target")
+REAP_DERIVED_KINDS = ("node_modules", ".next", ".open-next", ".cloudflare", ".turbo", ".astro", "target")
 # Astro writes these into .astro/ before any build output exists; an unignored .astro holding none of them is not its cache.
 REAP_ASTRO_FILES = ("data-store.json", "content-assets.mjs", "content-modules.mjs", "types.d.ts")
 # Disk pressure: clones of jobs that are parked or interrupted can hold a full disk while nothing runs in them. At or above
@@ -99,7 +99,7 @@ REAP_SCOPED_OWNERSHIP = (REAP_CACHE_WORKTREE, REAP_SCRATCH_CHECKOUT)
 REAP_RUSTC_INFO = ".rustc_info.json"
 REAP_VENDORED_NAMES = ("vendor", ".vendor", "vendored", "third_party", "third-party", "runtime", "runtimes", "bundled")  # a derived name below one of these is a vendored copy, not build output
 REAP_BUNDLE_SUFFIXES = (".app", ".framework", ".xcframework", ".appex", ".bundle")   # a macOS bundle's folder: everything below it is shipped, not built here
-REAP_PACKAGE_KINDS = ("node_modules", ".next", ".open-next", ".turbo", ".astro", "dist")   # output of a JS package: it sits beside that package's package.json
+REAP_PACKAGE_KINDS = ("node_modules", ".next", ".open-next", ".cloudflare", ".turbo", ".astro", "dist")   # output of a JS package: it sits beside that package's package.json
 REAP_BUILD_CONFIGS = ("vite.config.", "webpack.config.", "rollup.config.", "tsup.config.", "esbuild.config.", "svelte.config.", "astro.config.",
                       "next.config.", "nuxt.config.", "tsconfig", "tauri.conf.json")
 # A `dist` is build output only when EVERYTHING in it is recognisable web/build output (an allowlist of file types); anything else keeps it:
@@ -391,7 +391,7 @@ REAP_CLASSES = {
 }
 # Ignored entries a removable clone may hold: regenerable build and tool output only. Anything else ignored (local data,
 # downloads, logs, databases, notes) keeps the whole clone.
-CLONE_IGNORED_OK = frozenset(REAP_REGENERABLE + ("build", "out", ".cloudflare", ".svelte-kit", "coverage", ".cache", ".parcel-cache", ".vite",
+CLONE_IGNORED_OK = frozenset(REAP_REGENERABLE + ("build", "out", ".svelte-kit", "coverage", ".cache", ".parcel-cache", ".vite",
                                                  ".output", ".nuxt", "test-results", "playwright-report", "__pycache__", ".pytest_cache",
                                                  ".ruff_cache", ".mypy_cache", ".eslintcache", "storybook-static", ".venv", "venv",
                                                  ".DS_Store", ".ut-retention-disposable", ".build"))
@@ -402,7 +402,7 @@ CLONE_IGNORED_SUFFIXES = (".tsbuildinfo", ".pyc")
 # copied either, unless the clone goes whole under cloneProtectedCopies=remove: then they are saved owner-only (protected.tar.gz).
 REAP_ARCHIVE_SKIP = frozenset(REAP_REGENERABLE + (".build", ".venv", "venv", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache",
                                                   ".parcel-cache", ".svelte-kit", ".nuxt", ".output", ".vite", ".cache", "coverage",
-                                                  "test-results", "playwright-report", "storybook-static", ".cloudflare", ".gradle",
+                                                  "test-results", "playwright-report", "storybook-static", ".gradle",
                                                   "DerivedData", "Pods", ".dart_tool", ".expo", ".DS_Store"))
 REAP_ARCHIVE_MAX_BYTES = 4 * 2 ** 30   # input bytes one archive may copy; more is `archive-too-large` (named, never a silent skip)
 REAP_ARCHIVE_MAX_FILES = 200000        # files one archive may copy
@@ -622,6 +622,11 @@ def reap_disk_state(volume: str) -> dict | None:
 
 def reap_run(argv: list[str], timeout: float, env: dict | None = None, data: str | None = None):
     """Every external probe of the reaper goes through here."""
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise ReapRefused("dry-run-budget")
     if data is None:
         return subprocess.run(argv, capture_output=True, encoding="utf-8", errors="replace", timeout=timeout, env=env)
     with tempfile.TemporaryFile() as handle:  # an anonymous private file as stdin: no pipe to fill, no writer thread to stall
@@ -652,6 +657,9 @@ def reap_fd_walk(top: str, visit, limit: int, deadline: float | None = None, inc
     passed `deadline`, a tree deeper than REAP_MAX_DEPTH, a changed identity or an unreadable directory refuse; with `soft`
     an unreadable entry is noted there and skipped instead; `blind(name)` names more entries the visit sees by name only; `listing(rel, names)` sees every
     directory's entry names (still no stat) before any of them is visited or entered, and raises to refuse. Returns the number of entries listed."""
+    ceiling = getattr(REAP_PROBE, "cleanDeadline", None)
+    if ceiling is not None:
+        deadline = ceiling if deadline is None else min(ceiling, deadline)
     if scratch:
         reap_scratch_scope(top)  # exact configured task only, never a caller's protected_ok assertion
     top_info = os.lstat(top)
@@ -1540,7 +1548,9 @@ def reap_process_table() -> dict:
     ps_box: list = [None, None]
     # A UTF-8 character type, whatever this process has (none under launchd): names come as they are, not as escaped bytes.
     ps_env = {**{k: v for k, v in os.environ.items() if k != "LC_ALL"}, "LC_CTYPE": "UTF-8" if os.uname().sysname == "Darwin" else "C.UTF-8"}
+    ceiling = getattr(REAP_PROBE, "cleanDeadline", None)
     def run_ps():
+        REAP_PROBE.cleanDeadline = ceiling
         try:
             ps_box[0] = reap_probe(["ps", "-ww", "-axo", "pid=,ppid=,command="], 30, ps_env)
         except BaseException as exc:
@@ -1760,6 +1770,9 @@ def reap_metadata_size(path: str, seconds: float = 120, entry_limit: int = REAP_
         result["reason"] = "size-protected-ancestor"
         return result
     deadline, listed = time.monotonic() + seconds, 0
+    ceiling = getattr(REAP_PROBE, "cleanDeadline", None)
+    if ceiling is not None:
+        deadline = min(deadline, ceiling)
     vendored_cache: list = [None]
     def is_template(rel: str, name: str) -> bool:
         full = os.path.join(path, rel, name)
@@ -1889,6 +1902,8 @@ def reap_vendored_file(fd: int, name: str, digest: bool = False):
 
 def reap_vendored_templates(path: str) -> dict:
     """Manifest-verified env files only; a state directory, missing entry or mismatch invalidates its entire manifest."""
+    if reap_fold(os.path.basename(path)) == ".cloudflare":
+        return {}  # this build output must contain zero protected leaves
     manifests, protected, states = [], [], []
     def visit(rel, name, info, level, device):
         if reap_protected(name):
@@ -8725,6 +8740,11 @@ def reap_sweep(items: list[dict], mode: str, ctx: dict) -> tuple[list[dict], str
     ctx.setdefault("clones", ReapReport(eager=mode == "delete"))
     cleanup_owner = getattr(REAP_CLEANUP_OWNER, "held", None)
     for item in items:
+        if mode == "audit" and ctx.get("hardDeadline") is not None:
+            left = ctx["hardDeadline"] - time.monotonic()
+            if left <= 0:
+                break
+            ctx["sizeBudget"] = min(ctx.get("sizeBudget", 120), left)
         result = reap_item(item, mode, ctx)
         results.append(result)
         if cleanup_owner and cleanup_owner.get("stopped"):

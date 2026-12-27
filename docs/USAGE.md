@@ -21,9 +21,10 @@ trimreaper clean --trim-vm       # also shrink a stopped Colima VM's disk file (
 | What | How |
 |---|---|
 | npm, pnpm, yarn (1.x), bun, uv, pip, Go build, Homebrew caches | The tool's own cleaner (`npm cache clean --force`, `uv cache prune`, `brew cleanup --prune=all` ...), run from your home folder and skipped while that tool runs. Every cleaner gets `HOMEBREW_NO_ANALYTICS=1`, `DO_NOT_TRACK=1`, `HF_HUB_DISABLE_TELEMETRY=1`, `NPM_CONFIG_UPDATE_NOTIFIER=false` and `PIP_DISABLE_PIP_VERSION_CHECK=1`. Homebrew also drops old versions of installed formulae; it never uninstalls one (`HOMEBREW_NO_AUTOREMOVE`) |
+| Clack and Linack caches | `clack cache gc --max-size 1G` at 1 GiB (plain `cache gc` only if the flag is rejected); `linack gc --all` at 256 MiB. Use `--only clack` or `--only linack`. A running tool, open cache file, protected leaf or failed check keeps the cache. |
 | Docker build cache | `docker builder prune -af`, only when Docker is already running on a local socket (never a remote `DOCKER_HOST` or context, never volumes) |
 | Cargo's registry & git cache, Xcode's DerivedData, SwiftPM cache, CoreSimulator caches | Folder by folder through the same guarded removal as job folders, skipped while Cargo, rust-analyzer, Swift, Simulator or Xcode runs (`~/Library/org.swift.swiftpm` security/configuration/SDKs, Xcode Archives and Simulator Devices are never touched) |
-| Developer tool & macOS per-user caches (`dev-tool-caches`, `darwin-user-caches`) | Recognized idle regenerable caches under `~/.cache` / `~/Library/Caches` (Puppeteer, Cypress, Electron, Ruff, Mypy, node-gyp, TypeScript, Splash prefix cache, Clack `~/.cache/clack`), the Carl npm cache (`~/.carl/spill/cache/npm`) and macOS `_CS_DARWIN_USER_CACHE_DIR` (`clang`, `com.google.chrome.for.testing.helper`, `org.swift.swiftpm`, `node-compile-cache`), skipped while their tool runs or within the idle window |
+| Developer tool & macOS per-user caches (`dev-tool-caches`, `darwin-user-caches`) | Recognized idle regenerable caches under `~/.cache` / `~/Library/Caches` (Puppeteer, Cypress, Electron, Ruff, Mypy, node-gyp, TypeScript, Splash prefix cache, Clack `~/.cache/clack` only when its native cleaner is unavailable), the Carl npm cache (`~/.carl/spill/cache/npm`) and macOS `_CS_DARWIN_USER_CACHE_DIR` (`clang`, `com.google.chrome.for.testing.helper`, `org.swift.swiftpm`, `node-compile-cache`), skipped while their tool runs or within the idle window |
 | Agent worktrees | A linked git worktree no job owns goes after `worktreeIdleDays` (7) without a change (HEAD, the last reflog entry and the working-tree files; never the index, which every `git status` rewrites), or after 6 quiet hours when every job its own name gives (`-jNNNN`, `-J-NNNN`) finished `cloneExpiryDays` ago and nothing still depends on it, when it is unlocked and clean (edits hidden by `--skip-worktree` or `--assume-unchanged` count as changes), git ignores nothing in it but build output, it holds no `.env*` or other protected name (git-tracked `.env*.example`/`.sample`/`.template` files are allowed), no unfinished job declares it, no process uses it, and every commit its HEAD ever pointed at is on a branch, tag or remote. Its branch stays. A worktree whose folder is already gone is forgotten by its repository after 30 days, under the same commit check |
 | Project dependencies and output | `node_modules`, `.next`, `.open-next`, `.cloudflare`, `.output`, `.astro`, `.turbo`, `.svelte-kit`, `.nuxt`, `.parcel-cache`, `.vite`, `.venv` and Python tool caches inside any repository in the code homes, when git ignores the folder, its manifest (`package.json`, `Package.swift`, `pyproject.toml`, `requirements.txt` ...) sits beside it so one install brings it back, the project has gone `projectIdleHours` (48) without a change (6 hours for a copy named after a finished job), no running job works in it and no process uses anything in it. The routine rules also want the repository clean and pushed; a stash alone does not preserve ignored output. `dist` and `build` are touched only on the ladder (below) |
 | Rust build output | `debug` and `incremental` folders of every `target` in a repository (release artifacts stay) plus detached Cargo targets (`CARGO_TARGET_DIR` with valid `CACHEDIR.TAG` in agent scratch or user temp), skipped while Cargo or rust-analyzer runs. Discovery is breadth-first and never enters tool caches, virtual environments or dependency stores |
@@ -49,7 +50,9 @@ keep their own: `~/.codex/worktrees` (or `$CODEX_HOME/worktrees`), `~/.cursor/wo
 
 Cleanup sizes candidates, tries the largest first and stops when measured occupancy reaches the low watermark.
 `byRule` lists, for each rule, how many candidates it found and their size (`candidateBytes`) and what it kept, so
-`trimreaper clean --dry-run` shows what each rule would reclaim.
+`trimreaper clean --dry-run` shows what each rule would reclaim. Previews share a 45-second budget across
+planning, sizing, job sweeps, deduplication, compression and the report. `truncated: true` and `budgetReached: true`
+mean the results are partial. Narrow the preview with `--only` or allow more time with `--dry-run --budget 90`.
 `goalMet` and `remainingBytes` report the actual result; unknown disk measurements produce `null`, not success.
 Protected or active data may prevent reaching the goal. Missing or unreadable candidates are skipped with a named reason;
 independent candidates continue. A folder the filesystem refuses to release (an ACL that denies delete, immutable flags, another
@@ -140,7 +143,7 @@ Operational commands print a JSON document on stdout; `--help` and `--version` p
 
 | What | When |
 |---|---|
-| `node_modules`, `.next`, `.open-next`, `.turbo`, `.astro`, `target` in a job's clone | 15 minutes after the job finishes, when git ignores the folder (untracked `.astro` metadata is also recognized without an ignore rule) and tracks nothing in it. Uncommitted or stashed work in the clone does not preserve build output that rebuilds from the source that stays |
+| `node_modules`, `.next`, `.open-next`, `.cloudflare`, `.turbo`, `.astro`, `target` in a job's clone | 15 minutes after the job finishes, when git ignores the folder (untracked `.astro` metadata is also recognized without an ignore rule) and tracks nothing in it. Uncommitted or stashed work in the clone does not preserve build output that rebuilds from the source that stays |
 | `dist` in a job's clone | Once the clone itself expires (`dist` can hold a release) |
 | The whole clone | `cloneExpiryDays` (3) after every job named in it finished. Unsaved work is archived first |
 | Per-job scratch folders (`cacheRoot/J-NNNN/*`) | Tool caches (with a `CACHEDIR.TAG`) once the job finishes; anything else `evidenceExpiryDays` (14) after it finished. An interrupted job whose work a durable continuation took over counts as finished, from its verified interruption clock; one nothing continues counts as failed `interruptedExpiryDays` (7) after that clock. A finished job's folder holding only unsaved git work goes after `unsavedArchiveDays` (7), archived first |
@@ -173,7 +176,7 @@ legacy outputs without producer proof stay on the stricter route. See [the embed
 Under disk pressure (at or above `diskWarnPercent`, 75%), the derived output of parked or interrupted jobs goes too; they
 rebuild it when they resume. The pressure check runs during a `tick`. Where it applies (0.20.2):
 
-- the job's named clones (`node_modules`, `.next`, `.open-next`, `.turbo`, `.astro`, `target`; never `dist` there);
+- the job's named clones (`node_modules`, `.next`, `.open-next`, `.cloudflare`, `.turbo`, `.astro`, `target`; never `dist` there);
 - a git worktree or clone inside the job's cache folder (`<cacheRoot>/J-NNNN/<dir>` with a `.git`): the same dirs plus `dist`, which goes
   under disk pressure only, and only when everything in it is recognisable web output (anything else, or an installer, archive, signed bundle or release manifest in or beside it, keeps it);
 - a cache folder that is itself a Cargo target dir (`J-NNNN/target-rust`);

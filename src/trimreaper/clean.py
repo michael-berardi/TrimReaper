@@ -56,7 +56,27 @@ def clean_home(*rel: str) -> str:
     return str(Path(reap_home(), *rel))
 
 
+class CLEAN_DRY_LIMIT(Exception):
+    """Stop an unfinished preview, never return unvetted candidates from it."""
+
+
+def clean_budget_check() -> None:
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    if deadline is not None and time.monotonic() >= deadline:
+        raise CLEAN_DRY_LIMIT
+
+
+def clean_pool(workers: int):
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    return ThreadPoolExecutor(max_workers=workers, initializer=setattr, initargs=(REAP_PROBE, "cleanDeadline", deadline))
+
+
 def clean_run(argv: list[str], timeout: float) -> tuple[int, str]:
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            return 124, ""
     try:
         done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
                               timeout=timeout, env={**os.environ, **CLEAN_TOOL_ENV}, cwd=clean_home())
@@ -72,6 +92,11 @@ def clean_env_dir(variable: str, default: str, *tail: str):
         base = os.environ.get(variable)
         return [os.path.join(os.path.expanduser(base) if base else clean_home(default), *tail)]
     return where
+
+
+def clean_linack_cache() -> list[str]:
+    base = os.environ.get("XDG_CACHE_HOME") or clean_home(".cache")
+    return [os.environ.get("LINACK_CACHE_DIR") or os.path.join(base, "linack")]
 
 
 def clean_asked(*argv: str):
@@ -165,6 +190,9 @@ CLEAN_TOOLS = (
     {"name": "go", "argv": ["go", "clean", "-cache", "-testcache", "-fuzzcache"], "busy": ("go",), "where": clean_asked("go", "env", "GOCACHE"),
      "minBytes": 256 << 20},
     {"name": "homebrew", "argv": ["brew", "cleanup", "--prune=all"], "busy": ("brew",), "where": clean_asked("brew", "--cache"), "minBytes": 256 << 20},
+    {"name": "linack", "argv": ["linack", "gc", "--all"], "busy": ("linack",), "gate": "native-cache", "where": clean_linack_cache, "minBytes": 256 << 20},
+    {"name": "clack", "argv": ["clack", "cache", "gc", "--max-size", "1G"], "argvFallback": ["clack", "cache", "gc"], "busy": ("clack", "clackc"),
+     "gate": "native-cache", "where": lambda: [os.environ.get("CLACK_CACHE_DIR") or clean_home(".cache", "clack", "cas")], "minBytes": 1 << 30},
     {"name": "simulators", "deep": True, "argv": ["xcrun", "simctl", "delete", "unavailable"], "busy": ("simulator",), "ready": clean_simctl},
     {"name": "docker-build-cache", "argv": ["docker", "builder", "prune", "-af"], "busy": (), "ready": clean_docker_ready},
     {"name": "go-modules", "deep": True, "argv": ["go", "clean", "-modcache"], "busy": ("go", "gopls"), "where": clean_asked("go", "env", "GOMODCACHE")},
@@ -203,6 +231,7 @@ CLEAN_NAMES = tuple(t["name"] for t in CLEAN_TOOLS) + tuple(f["name"] for f in C
 CLEAN_RUNGS = ("routine", "idle-repositories", "worktrees-and-finished-jobs", "pinned-folders", "unmarked-retention", "archive-then-remove")
 CLEAN_STEADY = "steady"
 CLEAN_LADDER_SECONDS = 1200                    # an automatic pass begins no further rung after this; the next one goes on with that rung
+CLEAN_DRY_RUN_SECONDS = 45                     # default wall-clock budget for a dry-run clean pass across rungs, job sweep, dedupe and compress
 CLEAN_LADDER_CURSOR = "clean:ladder-next-v1"   # {"rung", "at"}: where to go on, never a permission; older than CLEAN_LADDER_CURSOR_HOURS it is ignored
 CLEAN_LADDER_CURSOR_HOURS = 6
 CLEAN_STEADY_NAMES = ("rust-build-output", "project-dependencies", "finished-jobs", "dedupe-clones", "compress-logs", "tagged-caches", "overflow-retention")   # the quiet pass takes nothing else
@@ -325,6 +354,7 @@ def clean_look_failed(errors: list, label: str, path: str, error: OSError) -> No
 
 def clean_scan(path: str, label: str, errors: list, listed: bool = False) -> list:
     """What a folder holds; `listed` when the folder itself comes from a listing, so that it may be gone by now."""
+    clean_budget_check()
     try:
         with os.scandir(path) as scan:
             return list(scan)
@@ -342,6 +372,7 @@ def clean_error_once(errors: list, item: dict) -> None:
 
 
 def clean_directory(entry, label: str, errors: list) -> bool:
+    clean_budget_check()
     try:
         if not entry.is_dir(follow_symlinks=False):
             return False
@@ -519,18 +550,28 @@ def clean_npm_gate(kind: str) -> None:
 
 
 def clean_tool_gate(entry: dict) -> str | None:
-    """Why a tool whose spec names a `gate` may not clean now: an install in progress, or a file of its cache open in any process. Always a
-    fresh look. An install does not hold every cache file open, so neither answer stands in for the other."""
+    """A fresh producer or cache proof, and an open-file check. Neither stands in for the other."""
     gate = (entry.get("spec") or {}).get("gate")
     if not gate:
         return None
+    paths = list(dict.fromkeys([*(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]))
     try:
-        clean_npm_gate(gate)
+        if gate == "native-cache":
+            if not paths:
+                return "cache-missing"
+            if paths != entry["spec"]["where"]() or str(Path.home()) != clean_home():
+                return "cache-location-changed"
+            for path in paths:
+                clean_folder_gates(path)
+        else:
+            clean_npm_gate(gate)
         table = reap_process_table()
-        for path in dict.fromkeys([*(entry.get("paths") or ()), *(entry.get("sizePaths") or ())]):
+        for path in paths:
             reap_holders(reap_canon(path), reap_canon(path), table)
     except ReapRefused as refusal:
         return str(refusal)
+    except OSError as error:
+        return clean_os_refusal(error)
     return None
 
 
@@ -580,6 +621,7 @@ def clean_main_repos(errors: list) -> list[str]:
     for top in clean_worktree_homes():
         stack = [(top, 0)]
         while stack:
+            clean_budget_check()
             folder, depth = stack.pop()
             if not clean_local_root(folder):
                 continue
@@ -778,8 +820,10 @@ def clean_newest_change_walk(path: str, gitdir: str | None, seconds: float) -> f
                     seen += 1
                     if seen > CLEAN_IDLE_WALK_ENTRIES:
                         raise CLEAN_IDLE_UNPROVED(f"idle-budget-exceeded:{CLEAN_IDLE_WALK_ENTRIES}-entries")
-                    if not seen % 256 and time.monotonic() > deadline:
-                        raise CLEAN_IDLE_UNPROVED(f"idle-budget-time-exceeded:{seconds:g}s")
+                    if not seen % 256:
+                        clean_budget_check()
+                        if time.monotonic() > deadline:
+                            raise CLEAN_IDLE_UNPROVED(f"idle-budget-time-exceeded:{seconds:g}s")
                     try:
                         info = entry.stat(follow_symlinks=False)
                     except OSError:
@@ -1011,7 +1055,7 @@ def clean_marker_gate(path: str) -> None:
 
 
 def clean_folder_gates(path: str) -> None:
-    """A cache folder with no cleaner of its own: no retention but `disposable`, no protected name, no nested repository."""
+    """A cache folder: no retention but `disposable`, no protected name, no nested repository."""
     # Check components before reading marker names: never traverse a protected or symlink ancestor.
     absolute = Path(os.path.abspath(path))
     for folder in reversed((absolute, *absolute.parents)):
@@ -1024,6 +1068,7 @@ def clean_folder_gates(path: str) -> None:
 
 
 def clean_listed(repo: str):
+    clean_budget_check()
     try:
         return clean_linked_worktrees(repo)
     except ReapRefused as refusal:
@@ -1033,12 +1078,21 @@ def clean_listed(repo: str):
 
 
 def clean_worktree_entries(errors: list, skipped: list) -> list[dict]:
-    entries, repos = [], clean_main_repos(errors)
-    with ThreadPoolExecutor(max_workers=8) as pool:  # git-bound: one repository per worker
+    cached = clean_memo_get("dry-worktree-entries")
+    if cached is not None:
+        entries, refused = cached
+        seen = {item["repo"] for item in skipped}
+        skipped.extend(item for item in refused if item["repo"] not in seen)
+        return [dict(entry) for entry in entries]
+    entries, refused, repos = [], [], clean_main_repos(errors)
+    with clean_pool(8) as pool:  # git-bound: one repository per worker
         found = list(pool.map(clean_listed, repos))
     for repo, records in zip(repos, found):
+        clean_budget_check()
         if isinstance(records, ReapRefused):
-            skipped.append({"repo": clean_tilde(repo), "reason": str(records)})
+            item = {"repo": clean_tilde(repo), "reason": str(records)}
+            refused.append(item)
+            skipped.append(item)
             continue
         for record in records:
             entry = {"name": CLEAN_WORKTREES, "kind": "worktree", "path": record["worktree"], "repo": repo, "git": record,
@@ -1055,6 +1109,8 @@ def clean_worktree_entries(errors: list, skipped: list) -> list[dict]:
             except OSError as error:
                 entry["keep"] = clean_os_refusal(error)
             entries.append(entry)
+    if clean_memo_get("dry-run"):
+        clean_memo_put("dry-worktree-entries", ([dict(entry) for entry in entries], refused))
     return entries
 
 
@@ -1174,6 +1230,7 @@ def clean_tree_walk(path: str, floor: float, strict: bool = False) -> tuple:
     changed = reap_scratch_changed if strict else (lambda info: info.st_mtime)
     stack = [(path, 0)]
     while stack:
+        clean_budget_check()
         folder, depth = stack.pop()
         if depth > REAP_MAX_DEPTH:
             return ("refused", "idle-scan-incomplete:depth" if strict else "idle-scan-incomplete")
@@ -1186,6 +1243,8 @@ def clean_tree_walk(path: str, floor: float, strict: bool = False) -> tuple:
         with os.scandir(folder) as entries:
             for entry in entries:
                 count += 1
+                if not count % 256:
+                    clean_budget_check()
                 if count > REAP_WALK_ENTRIES:
                     return ("refused", "idle-scan-incomplete:entries" if strict else "idle-scan-incomplete")
                 if strict:
@@ -1277,7 +1336,7 @@ def clean_playwright_needed(root: str) -> set[str]:
 CLEAN_RUST_SCAN_SKIP = frozenset({".git", "node_modules", "Library", ".cache", ".local", ".Trash", "dist", "build", ".build", "vendor", ".venv", "venv", "__pycache__",
                             "site-packages", ".next", ".open-next", ".astro", ".turbo", ".wrangler", ".cloudflare", ".svelte-kit", ".vercel", ".output", "coverage", ".pnpm-store",
                             "Pods", "DerivedData", ".gradle", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "screenshots"})
-CLEAN_RUST_SCAN_TOOL_CACHES = frozenset({"uv", "pip", "npm", "pnpm", "yarn", "bun", "cargo", "go-build", "huggingface", "codex-runtimes", "ms-playwright",
+CLEAN_RUST_SCAN_TOOL_CACHES = frozenset({"uv", "pip", "npm", "pnpm", "yarn", "bun", "cargo", "go-build", "clack", "linack", "huggingface", "codex-runtimes", "ms-playwright",
                                    "puppeteer", "node-gyp", "typescript", "prisma", "turbo", "pre-commit", "deno", "electron", "selenium"})
 CLEAN_RUST_SCAN_REPO_SEARCH_DEPTH = 4
 # Names only (one scandir per folder, no stat of files): about 10 s per million entries. Its own budget, larger than the engine's
@@ -1311,6 +1370,7 @@ def clean_detached_rust_targets(errors: list) -> list[tuple[str, str]]:
     for root in roots:
         stack = [(root, 0)]
         while stack:
+            clean_budget_check()
             folder, depth = stack.pop()
             if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
                 continue
@@ -1358,7 +1418,7 @@ CLEAN_DEV_TOOL_CACHES = (
     {"tool": "codex-sparkle", "busy": ("codex",), "paths": (("Library", "Caches", "com.openai.codex", "org.sparkle-project.Sparkle"),)},
     {"tool": "splash-prefix-cache", "busy": ("splash",), "paths": (("Library", "Caches", "Splash", "prefix-cache"),)},
     {"tool": "carl-npm-cache", "busy": (), "gate": "npm", "paths": ((".carl", "spill", "cache", "npm"),)},
-    {"tool": "clack-cas", "busy": ("clack", "clackc"), "paths": ((".cache", "clack"),)},
+    {"tool": "clack-cas", "native": "clack", "busy": ("clack", "clackc"), "paths": ((".cache", "clack"),)},
 )
 # Recognized regenerable dev/test caches inside macOS per-user Darwin cache dir ($DARWIN_USER_CACHE_DIR, sibling `C` of `TMPDIR`).
 CLEAN_DARWIN_USER_CACHES = (
@@ -1454,6 +1514,7 @@ def clean_release_like(path: str, levels: int = 3, limit: int = 20000, strict: b
     count, stack = 0, [(path, 0)]
     deadline = time.monotonic() + CLEAN_RELEASE_SCAN_SECONDS
     while stack:
+        clean_budget_check()
         if strict and time.monotonic() >= deadline:
             return "release-scan-incomplete"
         folder, depth = stack.pop()
@@ -1551,6 +1612,7 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
     # Breadth-first, so shallow repositories are found before any budget is spent deep inside one tree.
     stack, head = [(root, False, 0, "") for root in sorted(roots)], 0
     while head < len(stack):
+        clean_budget_check()
         folder, in_repo, depth, repo = stack[head]
         head += 1
         if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
@@ -1640,6 +1702,7 @@ def clean_job_outputs(errors: list, outputs: dict) -> list[tuple[str, str]]:
         jobs = []
     stack = [(job, 0, "") for job in jobs]
     while stack:
+        clean_budget_check()
         folder, depth, repo = stack.pop()
         if depth > REAP_MAX_DEPTH or any(reap_protected(part) for part in Path(folder).parts) or not clean_local_root(folder):
             continue
@@ -1730,6 +1793,7 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
     # of 3M): each root gets the whole budget, and the pass as a whole stops at CLEAN_TAGGED_TOTAL_ENTRIES.
     share, scanned = CLEAN_RUST_SCAN_ENTRIES, 0
     for root in roots:
+        clean_budget_check()
         if scanned > CLEAN_TAGGED_TOTAL_ENTRIES:
             errors.append({"clean": "tagged-caches", "path": clean_tilde(root),
                            "error": f"discovery-incomplete: more than {CLEAN_TAGGED_TOTAL_ENTRIES} entries in all roots"})
@@ -1737,6 +1801,7 @@ def clean_tagged_find(errors: list, steady: bool = False) -> list[tuple[str, str
         count, stack = 0, [(root, 0)]
         in_home = root in homes
         while stack:
+            clean_budget_check()
             folder, depth = stack.pop()
             if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
                 continue
@@ -2040,7 +2105,8 @@ def clean_scratch_debris_gates(entry: dict, table: dict | None) -> None:
         clean_tagged_live_job(scope)
         clean_stale_tree(path, entry.get("regenQuietHours", CLEAN_REGEN_QUIET_HOURS), fresh=table is None, strict=True, output=entry)
         return
-    proof = reap_scratch_idle_proof(scope)
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    proof = reap_scratch_idle_proof(scope) if deadline is None else reap_scratch_idle_proof(scope, seconds=deadline - time.monotonic())
     if not proof["idle"]:
         raise ReapRefused("idle-" + proof["reason"])
     if not repo:
@@ -2057,6 +2123,7 @@ def clean_scratch_debris_gates(entry: dict, table: dict | None) -> None:
     deadline = time.monotonic() + budget["seconds"]
     try:
         while pending:
+            clean_budget_check()
             if time.monotonic() >= deadline:
                 raise ReapRefused("idle-budget-time-exceeded")
             current = pending.pop()
@@ -2346,6 +2413,7 @@ def clean_links_inside_tree(root: str, target_dev: int, target_ino: int) -> int:
     count = 0
     stack = [root]
     while stack:
+        clean_budget_check()
         folder = stack.pop()
         try:
             with os.scandir(folder) as it:
@@ -2528,9 +2596,9 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
         reap_holders(target, target, table)
 
 
-def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> list[dict]:
-    """`rung` is a ladder profile (clean_profile); without one the routine rules apply."""
-    entries = []
+def clean_extra_discover(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> tuple[list[dict], list]:
+    """Discover extra-rule candidate folders (and temp-file batches) before per-rung gate checks."""
+    entries, temp_file_candidates = [], []
     proof = tuple(rung["outputProof"]) if rung else CLEAN_OUTPUT_PROOF
     wide = bool(rung and rung["wide"])
     temp_hours = rung["temp"]["user"] if rung and rung["rung"] != 0 and rung["name"] != CLEAN_STEADY else None
@@ -2634,7 +2702,6 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                     add("agent-leftovers", child.path, root)
         seen = {e["path"] for e in entries}
         sessions_root = os.path.realpath(f"/private/tmp/claude-{os.getuid()}")
-        temp_file_candidates: list[tuple[str, int, list]] = []
         for root, hours in clean_temp_roots():
             dir_hours = min(hours, temp_hours) if temp_hours else hours
             file_hours = max(CLEAN_TEMP_FILE_MIN_HOURS, dir_hours)
@@ -2690,6 +2757,9 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
     if "dev-tool-caches" in only:
         dev_hours = min(CLEAN_DEV_CACHE_IDLE_HOURS, 2) if (rung and isinstance(rung.get("rung"), int) and rung["rung"] >= 1) else CLEAN_DEV_CACHE_IDLE_HOURS
         for spec in CLEAN_DEV_TOOL_CACHES:
+            # Never follow native GC (even a refusal) with whole-folder removal on a later rung.
+            if spec.get("native") and not clean_installed(spec["native"]):
+                continue
             for rel in spec["paths"]:
                 if rel[0] == "Library" and os.uname().sysname != "Darwin":
                     continue
@@ -2713,9 +2783,27 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 target = os.path.join(darwin_root, spec["name"])
                 if os.path.isdir(target) and not os.path.islink(target):
                     add("darwin-user-caches", target, darwin_root, tool=spec["name"], busy=spec["busy"], idleHours=darwin_hours)
+    return entries, temp_file_candidates
+
+
+def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> list[dict]:
+    """`rung` is a ladder profile (clean_profile); without one the routine rules apply."""
+    # Within a dry pass targets and policy are fixed. Only the window, wider output set and emergency
+    # quiet period change discovery. Re-run gates on fresh copies: a new holder or claim must still win.
+    key = ("dry-extra", idle_hours, bool(rung and rung["wide"]), bool(rung and rung.get("emergency")))
+    cached = clean_memo_get(key)
+    if cached is not None:
+        entries, temp_file_candidates = cached
+        entries = [dict(entry) for entry in entries]
+    else:
+        entries, temp_file_candidates = clean_extra_discover(only, errors, idle_hours, rung)
+        if clean_memo_get("dry-run"):
+            clean_memo_put(key, ([dict(entry) for entry in entries], temp_file_candidates))
+    clean_budget_check()
     # this plan's own copy: clean_running_in keeps its one look at the running programs in it
     table = dict(reap_process_table()) if (entries or ("agent-leftovers" in only and temp_file_candidates)) else None
     for entry in entries:
+        clean_budget_check()
         if "keep" in entry:   # kept at discovery (the newest releases or outputs, an unproved reference search): nothing to probe
             continue
         try:
@@ -4069,6 +4157,7 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
         return []
     table = dict(reap_process_table())
     for entry in found:
+        clean_budget_check()
         try:
             clean_extra_gates(entry, table)
         except (ReapRefused, OSError) as error:
@@ -4078,8 +4167,10 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
 
 def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, hours: int = 48, rung: dict | None = None) -> list[dict]:
     """The candidates of one rung (`rung`: a clean_profile; none means the routine rules with `days` and `hours`)."""
-    names = clean_running()
+    needs_running = any(spec["name"] in only for spec in CLEAN_TOOLS) or any(spec["name"] in only for spec in CLEAN_FOLDERS)
+    names = clean_running() if needs_running else set()
     def probe_tool(spec):
+        clean_budget_check()
         entry = {"name": spec["name"], "kind": "tool-cache", "command": " ".join(spec["argv"]), "spec": spec,
                  "paths": [], "tier": "deep" if spec.get("deep") else "safe"}
         busy = sorted(set(spec["busy"]) & names)
@@ -4095,7 +4186,12 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
             if not_ready:
                 entry["keep"] = not_ready
         if not missing and spec.get("where"):
-            entry["paths"] = [p for p in spec["where"]() if os.path.isdir(p)]
+            paths = spec["where"]()
+            if spec.get("gate") == "native-cache" and any(not os.path.isabs(p) or not reap_inside(p, clean_home())
+                    or p == clean_home() or any(reap_protected(part) for part in Path(p).parts) or reap_canon(p) != p for p in paths):
+                entry.setdefault("keep", "unsafe-cache-root")
+                return entry
+            entry["paths"] = [p for p in paths if os.path.isdir(p)]
         if "keep" not in entry:
             held = clean_tool_marked(entry) or clean_tool_gate(entry)
             if held:
@@ -4107,12 +4203,13 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
         except OSError as error:
             return {"name": spec["name"], "kind": "tool-cache", "paths": [], "tier": "deep" if spec.get("deep") else "safe",
                     "keep": clean_os_refusal(error)}
-    with ThreadPoolExecutor(max_workers=8) as pool:  # each probe runs the tool once (`uv cache dir` ...)
+    with clean_pool(8) as pool:  # each probe runs the tool once (`uv cache dir` ...)
         entries = list(pool.map(tool_entry, [spec for spec in CLEAN_TOOLS if spec["name"] in only]))
     for uv_entry in [e for e in entries if e["name"] == "uv" and e["kind"] == "tool-cache"
                      and str(e.get("keep") or "").startswith("in-use:")]:
         entries.extend(clean_uv_archive_entries(uv_entry, errors))
     for spec in CLEAN_FOLDERS:
+        clean_budget_check()
         if spec["name"] not in only:
             continue
         busy = sorted(set(spec["busy"]) & names)
@@ -4134,6 +4231,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                     small = f"below-threshold:{(size['bytes'] or 0) >> 20}MB-of-{threshold >> 20}MB" if size["complete"] \
                         else "size-incomplete:" + str(size.get("reason"))
             for child in sorted(clean_scan(root, spec["name"], errors), key=lambda c: c.name):
+                clean_budget_check()
                 entry = {"name": spec["name"], "kind": "folder-cache", "path": child.path, "root": root, "paths": [child.path], "tier": "safe"}
                 try:
                     if not child.is_dir(follow_symlinks=False):
@@ -4155,6 +4253,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
     if CLEAN_WORKTREES in only:
         table = None
         for entry in clean_worktree_entries(errors, skipped):
+            clean_budget_check()
             entry["tier"], entry["paths"] = "safe", [entry["path"]] if entry["kind"] == "worktree" else []
             entry["idleDays"], entry["archiveMode"] = days, bool(rung and rung["archive"])
             try:
@@ -4225,19 +4324,25 @@ def clean_clone_private_size(path: str, seconds: float) -> dict | None:
     return {"bytes": total, "complete": True, "reason": None}
 
 
-def clean_size_all(entries: list[dict], shared: ReapReport | None = None) -> None:
+def clean_size_all(entries: list[dict], shared: ReapReport | None = None, *, deadline: float | None = None) -> None:
     """Size every entry; what its own paths share counts once in it, and `shared` learns what the entries share with each other."""
     jobs = [(entry, path, clones) for entry in entries for clones in (ReapClones(shared, clean_entry_key(entry)) if shared else ReapClones(),) for path in entry["paths"]]
     def size_one(job):
         try:
+            budget = CLEAN_SIZE_SECONDS
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return {"bytes": None, "complete": False, "reason": "size-time-limit"}
+                budget = min(CLEAN_SIZE_SECONDS, remaining)
             if job[0].get("name") == "browser-clones":
-                priv = clean_clone_private_size(job[1], CLEAN_SIZE_SECONDS)
+                priv = clean_clone_private_size(job[1], budget)
                 if priv is not None:
                     return priv
-            return reap_metadata_size(job[1], CLEAN_SIZE_SECONDS, templates=job[0].get("templates") or frozenset(), clones=job[2])
+            return reap_metadata_size(job[1], budget, templates=job[0].get("templates") or frozenset(), clones=job[2])
         except OSError as error:
             return {"bytes": None, "complete": False, "reason": clean_os_refusal(error)}
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with clean_pool(16) as pool:
         sized = list(pool.map(size_one, jobs))
     for entry in entries:
         entry["bytes"], entry["sizeComplete"] = 0, True
@@ -4272,6 +4377,13 @@ def clean_tool_marked(entry: dict) -> str | None:
     return None
 
 
+def clean_max_size_unsupported(done) -> bool:
+    """Retry only a diagnostic rejecting this exact option, not a failed GC or an unrelated usage error."""
+    return done.returncode in (1, 2) and any(
+        "--max-size" in line and re.search(r"(unknown|unrecognized|unexpected|unsupported|invalid) (option|argument|flag)", line)
+        for line in (done.stderr + "\n" + done.stdout).lower().splitlines())
+
+
 def clean_run_tool(entry: dict, run_id: str) -> None:
     def in_use() -> bool:
         busy = sorted(set(entry["spec"]["busy"]) & clean_running())
@@ -4290,23 +4402,32 @@ def clean_run_tool(entry: dict, run_id: str) -> None:
     allowed_by = reap_marker_state(*places)
     before_size = clean_measure_paths(paths) if paths and entry.get("sizeComplete", True) else None   # the plan could not size it: nor can this
     before = clean_free()
-    # after the measuring, which can take a while: the tool removes from here on
-    held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None) or clean_tool_gate(entry)
-    if held:
-        entry["keep"] = held
-        return
-    if in_use():   # last: the tool may have been started while its cache was measured
-        return
-    clean_receipt("plan", entry, run_id)
-    try:
-        done = subprocess.run(entry.get("argv") or entry["spec"]["argv"], stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
-                              timeout=CLEAN_TOOL_SECONDS, env={**os.environ, **CLEAN_TOOL_ENV}, cwd=clean_home())
-        last = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or [""]
-        outcome = "cleaned" if done.returncode == 0 else f"failed:exit-{done.returncode}:{last[0][:200]}"
-    except subprocess.TimeoutExpired:
-        outcome = f"failed:timeout-{CLEAN_TOOL_SECONDS}s"
-    except OSError as error:
-        outcome = "failed:" + reap_named(error)
+    argv = entry.get("argv") or entry["spec"]["argv"]
+    fallback = entry["spec"].get("argvFallback")
+    while True:
+        # Recheck after measuring, and again before a legacy cleaner can remove anything.
+        held = clean_tool_marked(entry) or ("retention-changed" if reap_marker_state(*places) != allowed_by else None) or clean_tool_gate(entry)
+        if held:
+            entry["keep"] = held
+            return
+        if in_use():
+            return
+        clean_receipt("plan", entry, run_id)
+        try:
+            done = subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace",
+                                  timeout=CLEAN_TOOL_SECONDS, env={**os.environ, **CLEAN_TOOL_ENV}, cwd=clean_home())
+            if fallback and clean_max_size_unsupported(done):
+                clean_receipt("result", entry, run_id, outcome="unsupported:--max-size")
+                argv, fallback = fallback, None
+                entry["argv"], entry["command"] = argv, " ".join(argv)
+                continue
+            last = (done.stderr.strip() or done.stdout.strip()).splitlines()[-1:] or [""]
+            outcome = "cleaned" if done.returncode == 0 else f"failed:exit-{done.returncode}:{last[0][:200]}"
+        except subprocess.TimeoutExpired:
+            outcome = f"failed:timeout-{CLEAN_TOOL_SECONDS}s"
+        except OSError as error:
+            outcome = "failed:" + reap_named(error)
+        break
     if entry["name"] == "docker-build-cache" and outcome == "cleaned":
         trim = clean_colima_trim()
         if trim is not None:
@@ -4782,7 +4903,7 @@ def clean_inventory() -> list[dict]:
         found.append(swap)
     for entry in found:
         entry.setdefault("paths", [entry["path"]] if "bytes" not in entry and entry.get("path") else [])
-    clean_size_all([e for e in found if e["paths"]])
+    clean_size_all([e for e in found if e["paths"]], deadline=getattr(REAP_PROBE, "cleanDeadline", None))
     for entry in found:
         entry.pop("paths", None)
         if entry.get("path"):
@@ -4808,7 +4929,7 @@ def clean_numeric(value):
     return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, shared: ReapReport | None = None) -> dict:
+def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, shared: ReapReport | None = None, *, deadline: float | None = None) -> dict:
     """One rung's pass over finished jobs' folders, through the job reaper's own guarded removal (`reap_sweep`: every gate, lock, handle
     probe, archive and receipt of a tick) but without the tick's two-jobs-per-run cap, and with the rung's shorter windows: a job
     counts once it finished `hours` ago; unmarked folders age out after that long (`evidenceExpiryDays`); with `clones`, whole clones
@@ -4836,6 +4957,9 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
         if item["class"] == "job-cache-subdir":
             return bool(CLEAN_JOB_REGENERABLE.match(os.path.basename(item["path"])))
         return item["class"] in ("job-clone-regenerable", "job-clone-root")  # a clone is listed only once its (shortened) window passed
+    if deadline is not None and time.monotonic() >= deadline:
+        out["incomplete"] = "dry-run-budget"
+        return out
     try:
         clones = reap_clone_roots()
         live_ids, live_idle = reap_live_snapshot()
@@ -4844,6 +4968,8 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
         out["incomplete"] = "job-sweep-unavailable:" + reap_named(error)
         return out
     ctx = {"run": run_id, "clones": shared, **({"table": table, "git": {}, "sizeBudget": 20} if dry_run else {})}  # a removal sizes with the engine's own budget
+    if dry_run and deadline is not None:
+        ctx["hardDeadline"] = deadline
     with db() as conn:
         jobs = rows(conn, "SELECT * FROM jobs WHERE status IN ('done','failed','cancelled','interrupted') ORDER BY finished_at")
         # One snapshot of what unfinished jobs claim, for this rung's whole sweep: each job's blocker check re-scanned every
@@ -4864,12 +4990,22 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
     except OSError:
         cached = None  # unreadable: look at every job, as before
     if cached is not None:
-        jobs = [j for j in jobs if j["id"] in cached or j["id"] in holding
-                or any(os.path.lexists(p) for p in reap_declared_paths(j) if p)]
+        present = []
+        for job in jobs:
+            if deadline is not None and time.monotonic() >= deadline:
+                out["incomplete"] = "dry-run-budget"
+                return out
+            if job["id"] in cached or job["id"] in holding or any(os.path.lexists(p) for p in reap_declared_paths(job) if p):
+                present.append(job)
+        jobs = present
     jobs.sort(key=lambda j: -(clean_numeric(j.get("finished_at")) or 0))  # newest first: the recent jobs hold the space
     limit = CLEAN_JOB_SECONDS // 3 if dry_run else CLEAN_JOB_SECONDS   # a dry run only estimates
     for job in jobs:
-        if time.monotonic() - started > limit:
+        now_mono = time.monotonic()
+        if deadline is not None and now_mono >= deadline:
+            out["incomplete"] = "dry-run-budget"
+            break
+        if now_mono - started > limit:
             out["incomplete"] = f"job-sweep-time-limit:{limit}s"
             break
         if goal_met is not None and goal_met():
@@ -4885,7 +5021,7 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
                     cached = reap_audit_cached(conn, job)
                     kept(blocker, 1, sum(e.get("bytes") or 0 for e in (cached or {}).get("entries", []) if e.get("state") != "gone"))
                     continue
-                items, notes = reap_job_items(job, clones, include_offloaded=False)
+                items, notes = reap_job_items(job, clones, deadline=deadline, include_offloaded=False)
                 for note in notes:
                     if note.startswith("scan incomplete:"):
                         out["incomplete"] = out["incomplete"] or f"job-scan-incomplete:{job['id']}"
@@ -4916,9 +5052,9 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
                     except OSError:
                         kept("reap-already-running", len(items), 0)
                         continue
-                before = clean_free()
+                before = None if dry_run else clean_free()
                 results, stopped = reap_sweep(items, "audit" if dry_run else "delete", ctx)
-                after = clean_free()
+                after = None if dry_run else clean_free()
                 out["jobs"] += 1
                 out["changedJobs"] = out.get("changedJobs", 0) + int(any(r["outcome"] == "deleted" for r in results))
                 out["items"] += len(results)
@@ -4951,6 +5087,8 @@ def clean_job_sweep(rung: dict, dry_run: bool, run_id: str, goal_met=None, share
     for head, sizes in kept_paths.items():
         out["kept"][head]["bytes"] += shared.total(sizes)
     if dry_run:
+        if deadline is not None and time.monotonic() >= deadline:
+            out["incomplete"] = "dry-run-budget"
         out["candidateBytes"] = clean_preview_bytes([], out["candidatePaths"], shared=shared)
     return out
 
@@ -5060,9 +5198,27 @@ def clean_pass(dry_run: bool, deep: bool = False, only: list | None = None, repo
 
 
 def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, policy: dict | None, escalate: bool | None, steady: bool) -> dict:
+    if not dry_run:
+        return clean_ladder_run(False, deep, only, report, policy, escalate, steady)
+    policy = policy if policy is not None else load_policy()
+    budget = clean_numeric(policy.get("_dryRunSeconds", CLEAN_DRY_RUN_SECONDS))
+    if not budget or not 0 < budget < float("inf"):
+        raise HostError("dry-run budget must be positive")
+    previous = getattr(REAP_PROBE, "cleanDeadline", None)
+    try:
+        deadline = REAP_PROBE.cleanDeadline = time.monotonic() + budget
+        out = clean_ladder_run(True, deep, only, report, policy, escalate, steady)
+        if time.monotonic() >= deadline:
+            out.update(truncated=True, budgetReached=True, dryRunBudgetSeconds=budget)
+        return out
+    finally:
+        REAP_PROBE.cleanDeadline = previous
+
+
+def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool, policy: dict | None, escalate: bool | None, steady: bool) -> dict:
     """Free space until the measured low watermark is reached. The routine rules run first, largest candidate first; when they cannot
     reach the goal the pass climbs the ladder (CLEAN_RUNGS), re-planning with each rung's wider windows, and stops at the first rung that
-    reaches it. A dry run plans every rung and removes nothing. `steady` is the quiet pass below the high watermark: it ignores the goal
+    reaches it. A dry run shares one budget across all stages and removes nothing. `steady` is the quiet pass below the high watermark: it ignores the goal
     and removes only what is long idle (CLEAN_STEADY_NAMES). The policy key `_ladderSeconds` (set by the automatic pass only) bounds the climb: no further rung is begun
     after it, and the next such pass goes on with that rung. The result says what each rung found and freed, what was really removed,
     the net change of free space and the folders that keep the most bytes, by reason."""
@@ -5072,12 +5228,15 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     if unknown:
         raise HostError(f"unknown clean targets: {', '.join(unknown)}", "targets: " + ", ".join(CLEAN_NAMES))
     chosen, errors, skipped = set(only or CLEAN_NAMES), [], []
+    if "dev-tool-caches" in chosen:
+        chosen.update(spec["native"] for spec in CLEAN_DEV_TOOL_CACHES if spec.get("native"))
     policy = policy if policy is not None else load_policy()
     high, low = clean_goals(policy)
+    started, waiting, seconds = time.monotonic(), None, policy.get("_ladderSeconds")
+    dry_deadline = getattr(REAP_PROBE, "cleanDeadline", None) if dry_run else None
     disk = clean_disk()
     initial = clean_occupancy(disk, low)
     rungs = [CLEAN_STEADY] if steady else clean_ladder(policy, escalate)
-    started, waiting, seconds = time.monotonic(), None, policy.get("_ladderSeconds")
     if seconds is not None and not steady and initial["goalMet"] is False:   # a goal that is met or unknown never begins above the routine rules
         rungs = rungs[clean_ladder_start(rungs):]
     tools = {t["name"] for t in CLEAN_TOOLS} | {f["name"] for f in CLEAN_FOLDERS}
@@ -5092,6 +5251,9 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     for position, rung_id in enumerate(rungs):
         if position and not steady and (current["goalMet"] is not False or stopped):
             break  # the goal is reached (or cannot be measured: then nothing is escalated on a guess): the rest of the ladder is not planned
+        if dry_deadline is not None and time.monotonic() >= dry_deadline:
+            waiting = rung_id
+            break
         if position and seconds is not None and time.monotonic() - started >= seconds:
             waiting = rung_id
             break
@@ -5100,7 +5262,13 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         if steady:
             names &= set(CLEAN_STEADY_NAMES)
         days = rung["worktreeHours"] / 24
-        entries = clean_plan(names, deep, errors, skipped, days, rung["projectHours"], rung)
+        try:
+            entries = clean_plan(names, deep, errors, skipped, days, rung["projectHours"], rung)
+        except (CLEAN_DRY_LIMIT, ReapRefused):
+            if dry_deadline is None or time.monotonic() < dry_deadline:
+                raise
+            waiting = rung_id   # no unfinished proof from this rung is counted as eligible
+            break
         exact = clean_memo_get("exact-path")
         if exact is not None:
             entries = [e for e in entries if e.get("path") == exact[0] and e.get("exactIdentity") == exact[1] and e["kind"] == "debris"]
@@ -5126,7 +5294,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                 entry["sizeComplete"] = True
             else:
                 entry["bytes"], entry["sizeComplete"] = known or (0, True)
-        clean_size_all(to_size, shared)
+        clean_size_all(to_size, shared, deadline=dry_deadline)
         sizes.update({clean_entry_key(e): (e["bytes"], e["sizeComplete"]) for e in to_size})
         clean_tool_thresholds(entries)
         clean_apply_tool_prune_skips(entries)
@@ -5149,7 +5317,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             merged[key] = entry
         report_rung = {"rung": rung_id, "name": rung["name"], "candidates": len(found),
                        "candidateBytes": clean_total(found, shared), "done": 0, "removedBytes": 0, "freedBytes": None, "goalMet": None}
-        free_before, rung_paths, rung_other = clean_free(), {}, 0
+        free_before, rung_paths, rung_other = None if dry_run else clean_free(), {}, 0
         sweeps = rung["job"] is not None and "finished-jobs" in chosen
         act = not dry_run and (steady or (initial["goalMet"] is not True and current["goalMet"] is not True))
         if act and (sweeps or any("keep" not in e for e in entries)):
@@ -5214,7 +5382,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
                     if not steady:
                         current = clean_occupancy(clean_disk(), low)
         elif dry_run and sweeps:
-            swept = clean_job_sweep(rung, True, run_id, shared=shared)
+            swept = clean_job_sweep(rung, True, run_id, shared=shared, deadline=dry_deadline)
             report_rung["jobs"] = {k: swept[k] for k in ("jobs", "items", "candidateBytes", "incomplete")}
             job_paths.update(swept["candidatePaths"])
             errors.extend(swept["errors"])
@@ -5226,7 +5394,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
             cumulative = clean_preview_bytes(preview, job_paths, include_overflow, shared)
             report_rung["candidateBytes"] = max(0, cumulative - preview_bytes)
             preview_bytes = max(preview_bytes, cumulative)
-        free_after = clean_free()
+        free_after = None if dry_run else clean_free()
         report_rung["freedBytes"] = None if dry_run or None in (free_before, free_after) else free_after - free_before
         report_rung["removedBytes"] = shared.total(rung_paths) + rung_other
         removed_paths.update(rung_paths)
@@ -5245,15 +5413,21 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
         clean_size_all(sized, shared)  # size only reported blockers still present on the last rung
         for entry in sized:
             entry["paths"] = []
-    dedupe_out = clean_dedupe(chosen, dry_run, policy) if CLEAN_DEDUPE_NAME in chosen and not stopped and (dry_run or steady or current["goalMet"] is not True) else None
-    compress_out = clean_compress(chosen, dry_run, policy) if CLEAN_COMPRESS_NAME in chosen and not stopped else None
+    dedupe_out = compress_out = None
+    if CLEAN_DEDUPE_NAME in chosen and not stopped and (dry_run or steady or current["goalMet"] is not True):
+        try:
+            dedupe_out = clean_dedupe(chosen, dry_run, policy, deadline=dry_deadline)
+        except CLEAN_DRY_LIMIT:
+            dedupe_out = {"name": CLEAN_DEDUPE_NAME, "incomplete": "dry-run-budget", "files": 0, "bytes": 0, "errors": []}
+    if CLEAN_COMPRESS_NAME in chosen and not stopped:
+        compress_out = clean_compress(chosen, dry_run, policy, deadline=dry_deadline)
     if not dry_run:
         clean_forget_refusals()
     for key, entry in merged.items():
         entry["firstEligibleRung"] = first_eligible.get(key)
         entry["rungDecisions"] = decisions[key]
     all_entries = sorted(merged.values(), key=lambda e: ("keep" in e, -(e.get("bytes") or 0)))
-    after = clean_disk()
+    after = disk if dry_run else clean_disk()
     final = clean_occupancy(after, low)
     done = [e for e in all_entries if e.get("outcome") in CLEAN_DONE]
     failed = [e for e in all_entries if e.get("outcome") and e not in done and "keep" not in e]
@@ -5290,7 +5464,11 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     if waiting is not None:
         out["nextRung"] = CLEAN_RUNGS[waiting] if isinstance(waiting, int) else str(waiting)
     if report:
-        out["report"] = clean_inventory()
+        try:
+            clean_budget_check()
+            out["report"] = clean_inventory()
+        except CLEAN_DRY_LIMIT:
+            out["report"] = []
     return out
 
 
@@ -5474,6 +5652,7 @@ def clean_dedupe_hash(path) -> str:
     fd = os.dup(path) if isinstance(path, int) else os.open(path, CLEAN_DEDUPE_READ)
     with os.fdopen(fd, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 20), b""):
+            clean_budget_check()
             digest.update(block)
     return digest.hexdigest()
 
@@ -5811,16 +5990,20 @@ def clean_dedupe_job_cache_roots(policy: dict | None, cache_root: str | None = N
     return tuple(sorted(roots))
 
 
-def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict:
+def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None, *, deadline: float | None = None) -> dict:
     """Clone byte-identical data files in job folders whose job is not running, and in agent scratch (dedupe.py). Removes nothing;
     the receipt says how many files and bytes were shared and how much the volume gained."""
-    deadline = None if chosen == {CLEAN_DEDUPE_NAME} else time.monotonic() + CLEAN_DEDUPE_PASS_SECONDS
+    if chosen != {CLEAN_DEDUPE_NAME}:
+        limit = time.monotonic() + CLEAN_DEDUPE_PASS_SECONDS
+        deadline = limit if deadline is None else min(limit, deadline)
     extra_errors = []
     def expired():
         return deadline is not None and time.monotonic() >= deadline
     def cutoff():
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "incomplete": "dedupe-time-limit",
                 "files": 0, "bytes": 0, "errors": extra_errors}
+    if expired():
+        return cutoff()
     effective_policy = policy if policy is not None else load_policy()
     try:
         with db() as conn:
@@ -5893,7 +6076,7 @@ def clean_dedupe(chosen: set, dry_run: bool, policy: dict | None = None) -> dict
             return cutoff()
     except OSError as error:  # an unreadable dedupe root defers dedupe without aborting the rest of clean_pass
         return {"name": CLEAN_DEDUPE_NAME, "dryRun": dry_run, "skipped": f"dedupe roots unreadable: {error}", "files": 0, "bytes": 0, "errors": extra_errors}
-    before = clean_free()
+    before = None if dry_run else clean_free()
     if dry_run:
         result = clean_dedupe_run(roots, True, skip_roots=job_cache_roots, deadline=deadline)
     else:
@@ -6039,17 +6222,24 @@ def clean_compress_roots(policy: dict, errors: list) -> list[str]:
     return found
 
 
-def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min_bytes: int | None = None, dry_run: bool = False):
+def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min_bytes: int | None = None, dry_run: bool = False,
+                              deadline: float | None = None):
     cutoff = at - idle_days * 86400
     floor = CLEAN_COMPRESS_MIN_BYTES if min_bytes is None else min_bytes
     for root in roots:
+        if deadline is not None and time.monotonic() >= deadline:
+            return
         try:
             device = os.lstat(root).st_dev
         except OSError:
             continue
         for folder, dirs, files in os.walk(root):
+            if deadline is not None and time.monotonic() >= deadline:
+                return
             kept = []
             for d in dirs:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 try:
                     info = os.lstat(os.path.join(folder, d))
                 except OSError:
@@ -6058,6 +6248,8 @@ def clean_compress_candidates(roots: list[str], idle_days: float, at: float, min
                     kept.append(d)
             dirs[:] = kept
             for name in files:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return
                 if CLEAN_COMPRESS_TEMP in name:
                     if not dry_run:  # a plan removes nothing
                         clean_compress_stale_temp(os.path.join(folder, name))
@@ -6251,11 +6443,14 @@ def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str 
             pass
 
 
-def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> dict:
+def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None, *, deadline: float | None = None) -> dict:
     """Transparent, lossless APFS compression (default `apfs`) or opt-in verified `.gz` compression (`gzip`) of idle history files."""
     policy = policy if policy is not None else load_policy()
     mode = policy.get("compressLogsMode", "apfs")
     result = {"name": CLEAN_COMPRESS_NAME, "mode": mode, "dryRun": dry_run, "planned": 0, "files": 0, "bytes": 0, "kept": {}, "errors": []}
+    if dry_run and deadline is not None and time.monotonic() >= deadline:
+        result["incomplete"] = "dry-run-budget"
+        return result
     days = policy.get("compressLogsIdleDays", 2)
     if not isinstance(days, (int, float)) or isinstance(days, bool) or days <= 0:
         result["skipped"] = "compressLogsIdleDays is 0 (off)"
@@ -6278,7 +6473,10 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
     min_bytes = policy.get("compressLogsMinBytes", CLEAN_COMPRESS_MIN_BYTES)
     if not isinstance(min_bytes, int) or isinstance(min_bytes, bool) or min_bytes < 0:
         min_bytes = CLEAN_COMPRESS_MIN_BYTES
-    planned = list(clean_compress_candidates(roots, days, now(), min_bytes=min_bytes, dry_run=dry_run))
+    planned = list(clean_compress_candidates(roots, days, now(), min_bytes=min_bytes, dry_run=dry_run, deadline=deadline))
+    if dry_run and deadline is not None and time.monotonic() >= deadline:
+        result["incomplete"] = "dry-run-budget"  # never count files before checking holders and retention
+        return result
     if not planned:
         return result
     try:
@@ -6288,6 +6486,9 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
         return result
     held = set()
     for _, _, _, name in table.get("files", ()):
+        if deadline is not None and time.monotonic() >= deadline:
+            result["incomplete"] = "dry-run-budget"
+            return result
         try:
             got = os.stat(name)
             held.add((got.st_dev, got.st_ino))
@@ -6295,7 +6496,12 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None) -> di
             continue
     planned = [(p, i) for p, i in planned if (i.st_dev, i.st_ino) not in held]
     if mode == "gzip":  # the original goes once its .gz is verified: a marked folder keeps the file itself
-        marks = {folder: clean_compress_marked(folder) for folder in {os.path.dirname(p) for p, _ in planned}}
+        marks = {}
+        for folder in {os.path.dirname(p) for p, _ in planned}:
+            if deadline is not None and time.monotonic() >= deadline:
+                result["incomplete"] = "dry-run-budget"
+                return result
+            marks[folder] = clean_compress_marked(folder)
         marked = sum(1 for p, _ in planned if marks[os.path.dirname(p)])
         if marked:
             result["kept"]["retention"] = marked
@@ -6345,7 +6551,7 @@ CLEAN_PASS = clean_pass  # the pass itself, whatever a host later binds the name
 def clean_pass_incomplete(out: dict) -> bool:
     """Partial work cannot earn an extended quiet period, even if the measured removal was zero."""
     def partial(record):
-        return any(record.get(key) for key in ("stopped", "incomplete", "errors", "deferred", "nextRung"))
+        return any(record.get(key) for key in ("stopped", "incomplete", "errors", "deferred", "nextRung", "truncated"))
     if partial(out) or (out.get("summary") or {}).get("failed"):
         return True
     for rung in out.get("rungs") or ():

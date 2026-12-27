@@ -201,6 +201,12 @@ def cmd_clean(args) -> dict:
         policy["cleanAtPercent"] = args.clean_at_percent
     if getattr(args, "clean_to_percent", None) is not None:
         policy["cleanToPercent"] = args.clean_to_percent
+    if getattr(args, "budget", None) is not None:
+        if not args.dry_run:
+            raise host.HostError("--budget requires --dry-run")
+        if args.budget <= 0:
+            raise host.HostError("--budget must be a positive number of seconds")
+        policy["_dryRunSeconds"] = args.budget
     exact = getattr(args, "exact_path", None)
     if exact is not None and getattr(args, "trim_vm", False):
         raise host.HostError("--exact-path cannot be combined with --trim-vm")
@@ -488,6 +494,7 @@ def parser() -> argparse.ArgumentParser:
 
     tidy = sub.add_parser("clean", help="free space outside jobs: tool caches, idle agent worktrees, idle repositories' output, finished jobs' folders; reports models and the rest")
     tidy.add_argument("--dry-run", action="store_true", help="plan, size and report; remove nothing")
+    tidy.add_argument("--budget", type=int, default=None, help=f"wall-clock seconds budget for --dry-run (default {clean.CLEAN_DRY_RUN_SECONDS})")
     tidy.add_argument("--deep", action="store_true", help="also the deep tier (Go module cache, unused Docker images)")
     tidy.add_argument("--only", action="append", metavar="NAMES", help="comma-separated targets: " + ",".join(clean.CLEAN_NAMES))
     tidy.add_argument("--exact-path", metavar="ABSOLUTE_PATH", help="narrow one --only output rule to one discovered directory; never its parent or siblings")

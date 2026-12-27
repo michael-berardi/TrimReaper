@@ -23,7 +23,7 @@ DAY = 86400
 # its removals would leave their receipts in the throwaway home. test_isolation.py fails when the source reads one not listed here.
 LOCATION_VARIABLES = ("XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_CONFIG_HOME", "CARGO_HOME", "CODEX_HOME", "COLIMA_HOME",
                       "UV_CACHE_DIR", "HF_HOME", "HF_HUB_CACHE", "OLLAMA_MODELS", "PLAYWRIGHT_BROWSERS_PATH", "XWIN_CACHE_DIR",
-                      "DOCKER_HOST", "TRIMREAPER_UPDATE_CACHE")
+                      "LINACK_CACHE_DIR", "CLACK_CACHE_DIR", "DOCKER_HOST", "TRIMREAPER_UPDATE_CACHE")
 
 
 class Home(unittest.TestCase):

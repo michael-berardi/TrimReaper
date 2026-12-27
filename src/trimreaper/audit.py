@@ -234,7 +234,8 @@ def _classify_hog(path: str, home: str, cfg: dict, policy: dict, sched: dict) ->
         if len(parts) >= 2 and parts[:2] in ((".cache", "uv"), (".cache", "pip"), (".cache", "go-build"),
                                               (".cache", "puppeteer"), (".cache", "Cypress"), (".cache", "electron"),
                                               (".cache", "ruff"), (".cache", "mypy"),
-                                              (".cache", "node-gyp"), (".cache", "typescript"), (".cache", "cargo-xwin")):
+                                              (".cache", "node-gyp"), (".cache", "typescript"), (".cache", "cargo-xwin"),
+                                              (".cache", "clack"), (".cache", "linack")):
             return "covered:tool-cache", "covered by `trimreaper clean` when idle and above size threshold"
         if len(parts) >= 3 and parts[:3] in (("Library", "Caches", "org.swift.swiftpm"), ("Library", "Caches", "ms-playwright"),
                                               ("Library", "Caches", "Homebrew"), ("Library", "Caches", "cargo-xwin"),

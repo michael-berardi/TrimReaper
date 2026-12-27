@@ -54,7 +54,7 @@ TrimReaper is for macOS. Free-space figures reflect the whole disk, including ot
 
 ## Privacy
 
-- No telemetry. TrimReaper works on your Mac.
+- TrimReaper runs locally with no telemetry.
 - In a terminal, it checks for a new version at most once a day. Set `TRIMREAPER_NO_UPDATE_CHECK=1` to turn that off.
 - Settings, receipts and archives stay local. Scheduled cleanups remove receipts, and most archives of old jobs, after 30 days.
 - [PRIVACY.md](PRIVACY.md) lists every file and how to remove it.
