@@ -57,7 +57,7 @@ Three more policy keys have no `CLEAN_POLICY` fallback, and a host that wants th
 `cleanEmergencyHours` (shorter windows on the worktree and finished-job rungs at that occupancy; `CLEAN_POLICY` ships 90 and 6), and
 `compressLogsIdleDays` / `compressLogsRoots` for the `compress-logs` target. That target runs `afsctool` on the host's files in every
 pass once roots are configured; with no roots it does nothing. Its result is `out["compress"]`; a host should surface
-`compress.errors` and `compress.freedBytes` in its own receipts.
+`compress.errors` and `compress.freedBytes` (the blocks the compressed files gave back) in its own receipts.
 
 Results include `initialOccupancy`, `finalOccupancy`, `remainingBytes` and `goalMet`.
 `disk_state()` must supply exact `usedBytes` and `freeBytes`: occupancy uses used/(used+free), not an APFS

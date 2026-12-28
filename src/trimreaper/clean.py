@@ -66,6 +66,39 @@ def clean_budget_check() -> None:
         raise CLEAN_DRY_LIMIT
 
 
+@contextmanager
+def clean_budget_share(share: float):
+    """Give one stage of a preview `share` of the time that is left, so that a slow stage leaves time for those after it. A real pass has
+    no budget and is not bounded here."""
+    whole = getattr(REAP_PROBE, "cleanDeadline", None)
+    if whole is None:
+        yield
+        return
+    at = time.monotonic()
+    REAP_PROBE.cleanDeadline = min(whole, at + max(0.0, whole - at) * share)
+    try:
+        yield
+    finally:
+        REAP_PROBE.cleanDeadline = whole
+
+
+def clean_budget_spent() -> bool:
+    deadline = getattr(REAP_PROBE, "cleanDeadline", None)
+    return deadline is not None and time.monotonic() >= deadline
+
+
+def clean_unchecked(*names) -> None:
+    """Name rules a preview had no time to finish: what it proved before is reported, the rest is never listed."""
+    clean_memo_put("unchecked", (clean_memo_get("unchecked") or set()) | set(names))
+
+
+def clean_unfinished(*names) -> None:
+    """Inside an `except`: a stage a preview cut off ends here, with its rules named. Any other refusal is raised again."""
+    if not clean_budget_spent():
+        raise
+    clean_unchecked(*names)
+
+
 def clean_pool(workers: int):
     deadline = getattr(REAP_PROBE, "cleanDeadline", None)
     return ThreadPoolExecutor(max_workers=workers, initializer=setattr, initargs=(REAP_PROBE, "cleanDeadline", deadline))
@@ -232,6 +265,9 @@ CLEAN_RUNGS = ("routine", "idle-repositories", "worktrees-and-finished-jobs", "p
 CLEAN_STEADY = "steady"
 CLEAN_LADDER_SECONDS = 1200                    # an automatic pass begins no further rung after this; the next one goes on with that rung
 CLEAN_DRY_RUN_SECONDS = 45                     # default wall-clock budget for a dry-run clean pass across rungs, job sweep, dedupe and compress
+CLEAN_DRY_PLAN_SHARE = 0.75                    # of the time left, what planning one rung of a preview may take; the rest sizes what it found
+CLEAN_DRY_DISCOVERY_SHARE = 0.5                # ... and of that, what looking for folders may take before the checks begin
+CLEAN_OWNER_WAIT_SECONDS = 300                 # how long an automatic pass waits for another worker's sweep (2026-12-28: they took up to 221 s)
 CLEAN_LADDER_CURSOR = "clean:ladder-next-v1"   # {"rung", "at"}: where to go on, never a permission; older than CLEAN_LADDER_CURSOR_HOURS it is ignored
 CLEAN_LADDER_CURSOR_HOURS = 6
 CLEAN_STEADY_NAMES = ("rust-build-output", "project-dependencies", "finished-jobs", "dedupe-clones", "compress-logs", "tagged-caches", "overflow-retention")   # the quiet pass takes nothing else
@@ -1546,7 +1582,8 @@ def clean_repo_walk(errors: list, wanted: frozenset, label: str) -> list[tuple[s
     if known is not None:
         return [(path, repo) for path, repo in known if os.path.lexists(path)]
     found = clean_repo_walk_scan(errors, wanted, label)
-    clean_memo_put(key, found)
+    if not clean_budget_spent():
+        clean_memo_put(key, found)
     return found
 
 
@@ -1612,7 +1649,9 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
     # Breadth-first, so shallow repositories are found before any budget is spent deep inside one tree.
     stack, head = [(root, False, 0, "") for root in sorted(roots)], 0
     while head < len(stack):
-        clean_budget_check()
+        if clean_budget_spent():   # a preview goes on with what it saw: every folder is still proved before it is listed
+            clean_unchecked(label)
+            break
         folder, in_repo, depth, repo = stack[head]
         head += 1
         if folder in seen or not clean_local_root(folder) or clean_swift_parent(os.path.basename(folder)):
@@ -1646,6 +1685,9 @@ def clean_repo_walk_scan(errors: list, wanted: frozenset, label: str) -> list[tu
                     stack.append((entry.path, in_repo, depth + 1, repo))
         except OSError as error:
             errors.append({"clean": label, "error": clean_tilde(folder) + ":" + reap_named(error)})
+        except CLEAN_DRY_LIMIT:
+            clean_unchecked(label)
+            break
     return sorted(found)
 
 
@@ -1981,6 +2023,15 @@ def clean_tagged_gates(entry: dict, table: dict | None) -> None:
     clean_once(("tagged-static", path), lambda: clean_tagged_static(path, root), table is None)
 
 
+def clean_plan_git_cache() -> dict | None:
+    """Repository verdicts one planning pass shares; None outside a pass, where nothing is remembered."""
+    cache = clean_memo_get("plan-git-proofs")
+    if cache is None and getattr(CLEAN_MEMO, "data", None) is not None:
+        cache = {}
+        clean_memo_put("plan-git-proofs", cache)
+    return cache
+
+
 def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
     """Shared repository, ownership and process proof for regenerable project output; return its idle limit."""
     path, repo = entry["path"], entry["repo"]
@@ -1991,6 +2042,8 @@ def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
     if not clean_local_root(path):
         raise ReapRefused("outside-home-volume")
     proof = tuple(entry.get("proof") or CLEAN_OUTPUT_PROOF)
+    if table is not None:
+        reap_holders(repo, repo, table)   # a plan has the answer at hand: no tree walk and no git for a repository in use. A removal asks last.
     def static():  # nothing here depends on how long the project has been quiet, so one pass proves it once
         clean_folder_gates(path)
         if clean_swift_parent(os.path.basename(path)):
@@ -2001,7 +2054,9 @@ def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
                 raise ReapRefused("release-artifact:" + found)
         # The exception is only for output whose ignored and untracked proofs both run.
         git_proof = proof + ("output-stash-ok",) if {"ignored", "untracked"}.issubset(proof) else proof
-        reap_git_proof(repo, path, git_proof)
+        # A plan asks the repository-wide questions (clean, HEAD, stash) once per repository, not once per output folder in it; the
+        # removal's own last look (no table) always asks again.
+        reap_git_proof(repo, path, git_proof, None if table is None else clean_plan_git_cache())
     clean_once(("output", path, proof), static, table is None)
     # A copy made for a job (site-j0042, .worktrees/J-0042): kept while that job is unfinished, and once it is finished its output
     # needs only CLEAN_PROJECT_JOB_IDLE_HOURS of quiet. Every other project needs the operator's idleHours.
@@ -2042,7 +2097,8 @@ def clean_repository_output_gates(entry: dict, table: dict | None) -> float:
         if os.path.islink(os.path.join(worktree["worktree"], os.path.basename(path))) and \
                 reap_canon(os.path.realpath(os.path.join(worktree["worktree"], os.path.basename(path)))) == reap_canon(path):
             raise ReapRefused("linked-worktree-symlink:" + os.path.basename(path))
-    reap_holders(repo, repo, table)
+    if table is None:
+        reap_holders(repo, repo, table)
     return limit
 
 
@@ -2597,8 +2653,29 @@ def clean_extra_gates(entry: dict, table: dict | None = None, *, fresh: bool | N
 
 
 def clean_extra_discover(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> tuple[list[dict], list]:
-    """Discover extra-rule candidate folders (and temp-file batches) before per-rung gate checks."""
+    """Discover extra-rule candidate folders (and temp-file batches) before per-rung gate checks. In a preview the rules share the time:
+    one slow walk must not leave every later rule unseen."""
     entries, temp_file_candidates = [], []
+    if getattr(REAP_PROBE, "cleanDeadline", None) is None:
+        clean_extra_find(entries, temp_file_candidates, only, errors, idle_hours, rung)
+        return entries, temp_file_candidates
+    listed = set().union(*CLEAN_DISCOVERY_ORDER)
+    groups = [group for group in (*(only & set(names) for names in CLEAN_DISCOVERY_ORDER), only - listed) if group]
+    for position, group in enumerate(groups):
+        with clean_budget_share(1 / (len(groups) - position)):
+            try:
+                clean_extra_find(entries, temp_file_candidates, group, errors, idle_hours, rung)
+            except (CLEAN_DRY_LIMIT, ReapRefused):
+                clean_unfinished(*group)
+    return entries, temp_file_candidates
+
+
+# The order in which clean_extra_find looks: a later rule skips what an earlier one listed.
+CLEAN_DISCOVERY_ORDER = (("rust-build-output",), ("project-dependencies", "swift-module-caches"), ("tagged-caches",), ("cli-releases",),
+                         ("coordinator-outputs",), ("release-scratch",), ("temp-build-caches",), ("overflow-retention",), ("agent-leftovers",))
+
+
+def clean_extra_find(entries: list[dict], temp_file_candidates: list, only: set, errors: list, idle_hours: int, rung: dict | None) -> None:
     proof = tuple(rung["outputProof"]) if rung else CLEAN_OUTPUT_PROOF
     wide = bool(rung and rung["wide"])
     temp_hours = rung["temp"]["user"] if rung and rung["rung"] != 0 and rung["name"] != CLEAN_STEADY else None
@@ -2783,7 +2860,6 @@ def clean_extra_discover(only: set, errors: list, idle_hours: int = 48, rung: di
                 target = os.path.join(darwin_root, spec["name"])
                 if os.path.isdir(target) and not os.path.islink(target):
                     add("darwin-user-caches", target, darwin_root, tool=spec["name"], busy=spec["busy"], idleHours=darwin_hours)
-    return entries, temp_file_candidates
 
 
 def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dict | None = None) -> list[dict]:
@@ -2796,22 +2872,43 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
         entries, temp_file_candidates = cached
         entries = [dict(entry) for entry in entries]
     else:
-        entries, temp_file_candidates = clean_extra_discover(only, errors, idle_hours, rung)
-        if clean_memo_get("dry-run"):
+        with clean_budget_share(CLEAN_DRY_DISCOVERY_SHARE):
+            entries, temp_file_candidates = clean_extra_discover(only, errors, idle_hours, rung)
+        if clean_memo_get("dry-run") and not clean_memo_get("unchecked"):
             clean_memo_put(key, ([dict(entry) for entry in entries], temp_file_candidates))
     clean_budget_check()
     # this plan's own copy: clean_running_in keeps its one look at the running programs in it
     table = dict(reap_process_table()) if (entries or ("agent-leftovers" in only and temp_file_candidates)) else None
-    for entry in entries:
-        clean_budget_check()
-        if "keep" in entry:   # kept at discovery (the newest releases or outputs, an unproved reference search): nothing to probe
-            continue
+    pending = [entry for entry in entries if "keep" not in entry]   # kept at discovery (the newest releases or outputs, an unproved reference search): nothing to probe
+    if getattr(REAP_PROBE, "cleanDeadline", None) is not None:   # a preview asks each rule in turn, so that one rule's folders do not use up the time of all
+        turns = Counter()
+        def turn(entry):
+            turns[entry["name"]] += 1
+            return turns[entry["name"]]
+        pending.sort(key=turn)
+    for position, entry in enumerate(pending):
         try:
+            clean_budget_check()
             with ExitStack() as stack:
                 clean_output_locks(stack, entry, False)
                 clean_extra_gates(entry, table)
-        except (ReapRefused, OSError) as error:
+        except (CLEAN_DRY_LIMIT, ReapRefused, OSError) as error:
+            if clean_budget_spent():   # a refusal at the deadline may be the deadline's own: neither a candidate nor kept, only not checked
+                late = {id(e) for e in pending[position:]}
+                clean_unchecked(*(e["name"] for e in pending[position:]), *({"agent-leftovers"} & only))
+                return [e for e in entries if id(e) not in late]
             entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
+    try:
+        clean_extra_follow(entries, only, errors, table, temp_file_candidates)
+    except CLEAN_DRY_LIMIT:
+        clean_unchecked(*({"agent-leftovers", "temp-build-caches"} & only))
+    return entries
+
+
+def clean_extra_follow(entries: list[dict], only: set, errors: list, table: dict | None, temp_file_candidates: list) -> None:
+    """What the verdicts on the folders make possible: single old files and rebuildable children of folders that stay."""
+    if "temp-build-caches" in only:
+        entries.extend(clean_compile_cache_batches(entries, table))
     if "agent-leftovers" in only:
         # Temp-root folders kept only because they contain a protected leaf (such as `.wrangler` or `.env`) stay intact,
         # while their direct regenerable children (such as `node_modules`) may still be reaped if they hold no protected names.
@@ -2840,6 +2937,7 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                 try:
                     clean_extra_gates(child_entry, table)
                 except (ReapRefused, OSError) as error:
+                    clean_budget_check()
                     child_entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
                 regen_children.append(child_entry)
         entries.extend(regen_children)
@@ -2857,7 +2955,6 @@ def clean_extra_entries(only: set, errors: list, idle_hours: int = 48, rung: dic
                     entries.append({"name": "agent-leftovers", "kind": "temp-file-batch", "path": root, "root": root,
                                     "paths": [], "tier": "safe", "idleHours": file_hours, "files": kept_files,
                                     "fileCount": len(kept_files), "bytes": sum(f[6] for f in kept_files), "sizeComplete": True, **keep})
-    return entries
 
 
 # ---- reclaim rules (0.20.0) ----------------------------------------------------------------------------------------------------------
@@ -3443,6 +3540,44 @@ def clean_temp_build_entries(errors: list, add) -> None:
                         add("temp-build-caches", version.path, child.path, idleHours=CLEAN_TEMP_BUILD_HOURS)
             elif CLEAN_TEMP_BUILD.match(child.name):
                 add("temp-build-caches", child.path, root, idleHours=CLEAN_TEMP_BUILD_HOURS)
+
+
+def clean_compile_cache_root(path: str) -> bool:
+    """A version folder of Node's compile cache directly in one of the temp folders."""
+    cache = os.path.dirname(path)
+    return os.path.basename(cache) == "node-compile-cache" and os.path.dirname(cache) in {os.path.realpath(r) for r, _ in clean_temp_roots()}
+
+
+def clean_compile_cache_batches(entries: list[dict], table: dict | None) -> list[dict]:
+    """The old files of a compile cache in use. While any Node program runs the folder is never quiet as a whole: 2026-12-28 one had
+    grown to 4.5 GB in two hours. Node writes each entry once, under its own name, and compiles again what it does not find, so each
+    file waits CLEAN_TEMP_BUILD_HOURS by itself. Only a folder that passed every other check of its rule is looked into."""
+    batches = []
+    for entry in entries:
+        if entry["name"] != "temp-build-caches" or not str(entry.get("keep") or "").startswith(("recent:", "in-use:")) \
+                or not clean_compile_cache_root(entry["path"]):
+            continue
+        root, hours = entry["path"], entry["idleHours"]
+        cutoff, files = now() - hours * 3600, []
+        held, cmds = clean_temp_files_held(table or {}, [root])
+        cmds = [cmd for cmd in cmds if "node-compile-cache" in cmd]
+        try:
+            with os.scandir(root) as scan:
+                for child in scan:
+                    clean_budget_check()
+                    try:
+                        info = child.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1 and reap_scratch_changed(info) <= cutoff
+                            and (info.st_dev, info.st_ino) not in held and not clean_temp_file_cmd_match(root, child.name, cmds)):
+                        files.append((child.name, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_blocks * 512))
+        except OSError:
+            continue   # the folder's own entry says why it stays
+        if files:
+            batches.append({"name": "temp-build-caches", "kind": "temp-file-batch", "path": root, "root": root, "paths": [], "tier": "safe",
+                            "idleHours": hours, "files": files, "fileCount": len(files), "bytes": sum(f[6] for f in files), "sizeComplete": True})
+    return batches
 
 
 def clean_reclaim_gates(entry: dict, table: dict | None) -> None:
@@ -4161,12 +4296,24 @@ def clean_uv_archive_entries(uv_entry: dict, errors: list) -> list[dict]:
         try:
             clean_extra_gates(entry, table)
         except (ReapRefused, OSError) as error:
+            clean_budget_check()
             entry["keep"] = str(error) if isinstance(error, ReapRefused) else clean_os_refusal(error)
     return found
 
 
 def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, hours: int = 48, rung: dict | None = None) -> list[dict]:
-    """The candidates of one rung (`rung`: a clean_profile; none means the routine rules with `days` and `hours`)."""
+    """The candidates of one rung (`rung`: a clean_profile; none means the routine rules with `days` and `hours`). A preview that runs out
+    of time returns what it had proved by then."""
+    entries: list[dict] = []
+    try:
+        clean_plan_fill(entries, only, deep, errors, skipped, days, hours, rung)
+    except (CLEAN_DRY_LIMIT, ReapRefused):
+        clean_unfinished(*only)
+    clean_apply_refusals(entries)
+    return entries
+
+
+def clean_plan_fill(entries: list[dict], only: set, deep: bool, errors: list, skipped: list, days: float, hours: int, rung: dict | None) -> None:
     needs_running = any(spec["name"] in only for spec in CLEAN_TOOLS) or any(spec["name"] in only for spec in CLEAN_FOLDERS)
     names = clean_running() if needs_running else set()
     def probe_tool(spec):
@@ -4204,7 +4351,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
             return {"name": spec["name"], "kind": "tool-cache", "paths": [], "tier": "deep" if spec.get("deep") else "safe",
                     "keep": clean_os_refusal(error)}
     with clean_pool(8) as pool:  # each probe runs the tool once (`uv cache dir` ...)
-        entries = list(pool.map(tool_entry, [spec for spec in CLEAN_TOOLS if spec["name"] in only]))
+        entries.extend(pool.map(tool_entry, [spec for spec in CLEAN_TOOLS if spec["name"] in only]))
     for uv_entry in [e for e in entries if e["name"] == "uv" and e["kind"] == "tool-cache"
                      and str(e.get("keep") or "").startswith("in-use:")]:
         entries.extend(clean_uv_archive_entries(uv_entry, errors))
@@ -4246,6 +4393,7 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                     else:
                         clean_folder_gates(child.path)
                 except ReapRefused as refusal:
+                    clean_budget_check()
                     entry["keep"] = str(refusal)
                 except OSError as error:
                     entry["keep"] = clean_os_refusal(error)
@@ -4268,13 +4416,12 @@ def clean_plan(only: set, deep: bool, errors: list, skipped: list, days: float, 
                     table = table or reap_process_table()  # one snapshot for the plan; removal probes fresh
                     clean_worktree_gates(entry, days, table, entry["archiveMode"])
             except ReapRefused as refusal:
+                clean_budget_check()
                 entry["keep"] = str(refusal)
             except OSError as error:
                 entry["keep"] = clean_os_refusal(error)
             entries.append(entry)
     entries.extend(clean_extra_entries(only, errors, hours, rung))
-    clean_apply_refusals(entries)
-    return entries
 
 
 def clean_clone_private_size(path: str, seconds: float) -> dict | None:
@@ -4536,7 +4683,8 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
     open-handle status right before `unlinkat`, and writes one summary receipt per root."""
     root = entry["path"]
     allowed_roots = {os.path.realpath(r) for r, _ in clean_temp_roots()}
-    if reap_canon(root) != root or root not in allowed_roots:
+    compiled = entry["name"] == "temp-build-caches" and clean_compile_cache_root(root)
+    if reap_canon(root) != root or not (compiled or root in allowed_roots):
         raise ReapRefused("outside-temp-roots")
     files = entry.get("files") or []
     if not files:
@@ -4554,7 +4702,10 @@ def clean_remove_temp_files(entry: dict, run_id: str) -> None:
     try:
         table = reap_process_table()
         held_inodes, cmds = clean_temp_files_held(table, [root])
-        cutoff = now() - max(CLEAN_TEMP_FILE_MIN_HOURS, entry.get("idleHours", CLEAN_TEMP_FILE_MIN_HOURS)) * 3600
+        shortest = CLEAN_TEMP_BUILD_HOURS if compiled else CLEAN_TEMP_FILE_MIN_HOURS
+        cutoff = now() - max(shortest, entry.get("idleHours", shortest)) * 3600
+        if compiled:
+            cmds = [cmd for cmd in cmds if "node-compile-cache" in cmd]   # tens of thousands of files, each compared with every command line
         uid = os.getuid()
         root_fd = os.open(root, REAP_ROOT_FLAGS)
         opened = os.fstat(root_fd)
@@ -5208,7 +5359,7 @@ def clean_pass_run(dry_run: bool, deep: bool, only: list | None, report: bool, p
     try:
         deadline = REAP_PROBE.cleanDeadline = time.monotonic() + budget
         out = clean_ladder_run(True, deep, only, report, policy, escalate, steady)
-        if time.monotonic() >= deadline:
+        if time.monotonic() >= deadline or out.get("uncheckedRules"):
             out.update(truncated=True, budgetReached=True, dryRunBudgetSeconds=budget)
         return out
     finally:
@@ -5263,7 +5414,8 @@ def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool,
             names &= set(CLEAN_STEADY_NAMES)
         days = rung["worktreeHours"] / 24
         try:
-            entries = clean_plan(names, deep, errors, skipped, days, rung["projectHours"], rung)
+            with clean_budget_share(CLEAN_DRY_PLAN_SHARE):
+                entries = clean_plan(names, deep, errors, skipped, days, rung["projectHours"], rung)
         except (CLEAN_DRY_LIMIT, ReapRefused):
             if dry_deadline is None or time.monotonic() < dry_deadline:
                 raise
@@ -5294,6 +5446,8 @@ def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool,
                 entry["sizeComplete"] = True
             else:
                 entry["bytes"], entry["sizeComplete"] = known or (0, True)
+        if dry_run:
+            to_size.sort(key=lambda e: "keep" in e)   # when the time runs out, know what would go before what stays
         clean_size_all(to_size, shared, deadline=dry_deadline)
         sizes.update({clean_entry_key(e): (e["bytes"], e["sizeComplete"]) for e in to_size})
         clean_tool_thresholds(entries)
@@ -5321,7 +5475,9 @@ def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool,
         sweeps = rung["job"] is not None and "finished-jobs" in chosen
         act = not dry_run and (steady or (initial["goalMet"] is not True and current["goalMet"] is not True))
         if act and (sweeps or any("keep" not in e for e in entries)):
-            with reap_cleanup_owner("clean"):
+            # An automatic pass planned for minutes: it waits for another worker's sweep instead of throwing that plan away. Every folder is
+            # proved again right before it goes, however long this took.
+            with reap_cleanup_owner("clean", **({"wait": CLEAN_OWNER_WAIT_SECONDS} if seconds is not None else {})):
                 if not steady:
                     current = clean_occupancy(clean_disk(), low)
                 small_temp_eligible = sum(1 for e in entries if "keep" not in e and clean_entry_key(e) not in attempted and clean_is_small_temp_dir(e))
@@ -5402,6 +5558,9 @@ def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool,
         removed_total = shared.total(removed_paths) + removed_other
         report_rung["goalMet"] = None if steady else (initial["goalMet"] if dry_run else clean_occupancy(clean_disk(), low)["goalMet"])
         reports.append(report_rung)
+        if dry_run and clean_memo_get("unchecked"):
+            waiting = rung_id   # a partial plan: the wider rungs would only repeat it
+            break
     if seconds is not None and not dry_run and not steady:
         clean_ladder_save(waiting, errors)
     if not dry_run and not steady and waiting is None and clean_occupancy(clean_disk(), low)["goalMet"] is not True:
@@ -5461,6 +5620,9 @@ def clean_ladder_run(dry_run: bool, deep: bool, only: list | None, report: bool,
         out["diskAfter"] = after
     if stopped:
         out["stopped"] = stopped
+    if dry_run and clean_memo_get("unchecked"):
+        out["uncheckedRules"] = sorted(clean_memo_get("unchecked"))
+        out.setdefault("incomplete", "dry-run-budget")
     if waiting is not None:
         out["nextRung"] = CLEAN_RUNGS[waiting] if isinstance(waiting, int) else str(waiting)
     if report:
@@ -6443,6 +6605,15 @@ def clean_compress_gzip_one(tool: str, path: str, info, deadline: float) -> str 
             pass
 
 
+def clean_compress_saved(path: str, info, mode: str) -> int:
+    """Allocated bytes one compressed file gave back; 0 when that cannot be read."""
+    try:
+        after = os.lstat(path + ".gz" if mode == "gzip" else path)
+    except OSError:
+        return 0
+    return (info.st_blocks - after.st_blocks) * 512
+
+
 def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None, *, deadline: float | None = None) -> dict:
     """Transparent, lossless APFS compression (default `apfs`) or opt-in verified `.gz` compression (`gzip`) of idle history files."""
     policy = policy if policy is not None else load_policy()
@@ -6511,7 +6682,7 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None, *, de
     result["plannedBytes"] = sum(i.st_size for _, i in planned)
     if dry_run:
         return result
-    before, deadline = clean_free(), time.monotonic() + CLEAN_COMPRESS_SECONDS
+    before, saved, deadline = clean_free(), 0, time.monotonic() + CLEAN_COMPRESS_SECONDS
     worker = clean_compress_gzip_one if mode == "gzip" else clean_compress_one
     for start in range(0, len(planned), CLEAN_COMPRESS_BATCH):
         if time.monotonic() >= deadline:
@@ -6527,6 +6698,7 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None, *, de
                     if reason is None:
                         result["files"] += 1
                         result["bytes"] += info.st_size
+                        saved += clean_compress_saved(path, info, mode)
                     else:
                         key = reason.split(":", 1)[0]
                         result["kept"][key] = result["kept"].get(key, 0) + 1
@@ -6541,7 +6713,8 @@ def clean_compress(chosen: set, dry_run: bool, policy: dict | None = None, *, de
             result["deferred"] = len(planned) - start
             break
     after = clean_free()
-    result["freedBytes"] = None if None in (before, after) else after - before
+    result["freedBytes"] = saved   # these files' own blocks; the volume also moves with every other writer (-2.3 GB beside 5 MB of logs)
+    result["volumeFreeDeltaBytes"] = None if None in (before, after) else after - before
     return result
 
 
@@ -6684,7 +6857,10 @@ def clean_auto(conn, policy: dict, actions: list, errors: list, event=None) -> N
                     "done": out["summary"]["done"], "freedBytes": freed, "volumeFreeDeltaBytes": freed, "removedBytes": removed or 0,
                     **({"goalUnreachableNow": True} if goal_unreachable_now else {}),
                     "rungs": [{k: r[k] for k in ("name", "done", "removedBytes", "goalMet")} for r in out.get("rungs", [])],
-                    "topBlockers": out.get("topBlockers", [])[:5], **({"nextRung": out["nextRung"]} if "nextRung" in out else {})})
+                    "topBlockers": out.get("topBlockers", [])[:5],
+                    "largestKept": [{k: i.get(k) for k in ("path", "name", "bytes", "keep")} for i in sorted(
+                        (i for i in out.get("items", []) if i.get("keep") and i.get("bytes") and i.get("name") != "overflow-retention"),
+                        key=lambda i: -i["bytes"])[:5]], **({"nextRung": out["nextRung"]} if "nextRung" in out else {})})
     errors.extend(out["errors"])
     clean_compress_report(out, actions, errors)
     clean_swap_report(errors)
@@ -6700,7 +6876,8 @@ def clean_compress_report(out: dict, actions: list, errors: list) -> None:
         errors.append({"clean": CLEAN_COMPRESS_NAME, "error": "deferred:" + compressed["skipped"], "deferred": compressed.get("deferred", 0)})
     if compressed.get("files"):
         actions.append({"did": "compressed-history", "files": compressed["files"], "bytes": compressed["bytes"],
-                        "freedBytes": compressed.get("freedBytes"), "deferred": compressed.get("deferred", 0)})
+                        "freedBytes": compressed.get("freedBytes"), "volumeFreeDeltaBytes": compressed.get("volumeFreeDeltaBytes"),
+                        "deferred": compressed.get("deferred", 0)})
 
 
 def clean_steady_due(conn, policy: dict) -> bool:

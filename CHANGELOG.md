@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.32.1 (2026-12-28)
+
+- **A dry run that runs out of time shows what it found.** One plan covered every rule and was dropped whole at the deadline, so a full disk gave 90 seconds of work and every count 0. Planning, discovery and sizing now each have a share of the budget, every rule gets a turn, and `uncheckedRules` names what was not finished. A folder that was not checked in time is still never listed.
+- **Planning is cheaper.** A plan asks git whether a repository is clean once per repository, not once per output folder, and looks for processes in it first. Every removal still asks everything again.
+- **An automatic pass waits for another cleanup.** It gave up at once when another worker held the cleanup lock, after planning for many minutes. It now waits up to 5 minutes.
+- **Node's compile cache shrinks while Node runs.** The folder was only taken when nothing in it had changed for an hour, so one in steady use grew to 4.5 GB. Its files now go one by one once they are an hour old and no process has them open.
+- **Receipts say what happened.** `compressed-history` reported the change of the whole volume as its own (`freedBytes` -2.3 GB for 5 MB of logs); it now reports the blocks its files gave back, and `volumeFreeDeltaBytes` separately. The automatic pass lists the five largest folders it kept, with the reason (`largestKept`).
+
 ## 0.32.0 (2026-12-27)
 
 - **Clack and Linack caches stay small.** The clean pass runs `clack cache gc --max-size 1G` once the cache holds 1 GiB, and `linack gc --all` from 256 MiB. A running tool, an open cache file, a protected name or a failed check keeps the cache. A Clack without `--max-size` gets the plain `clack cache gc`. While the tool is installed its cache folder is never removed whole.
